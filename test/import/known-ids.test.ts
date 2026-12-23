@@ -20,7 +20,6 @@ import { ph } from '../../src/import/placeholder.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
 import type { SqlClient } from '../../src/sync/store.js';
 import { startFakeSpineRead, type FakeSpineRead } from '../helpers/fakeSpineRead.js';
-import { lockTried } from '../helpers/lockTries.js';
 import { DISPLAY, ok, startSyncApp, SyncCaller, type SyncApp } from '../helpers/syncClient.js';
 import { startSyncDatabase, type SyncDatabase } from '../helpers/syncDatabase.js';
 import { CapturedLog } from '../helpers/syncLog.js';
@@ -316,14 +315,14 @@ async function holdUserLock(userId: string) {
   await holder.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [0x73796e63, userId]);
   return holder;
 }
-/** Until some session waits on an advisory lock: a Push or the sweep, which queue for it (an import does not: lockTried). */
+/** Until some session waits on an advisory lock: the import has looked up and pre-written by then. */
 async function lockWaited(): Promise<void> {
   for (let i = 0; i < 200; i += 1) {
     const { rows } = await db.admin.query<{ n: string }>("SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted");
     if (rows[0]!.n !== '0') return;
     await sleep(20);
   }
-  throw new Error('nothing waited on the member lock');
+  throw new Error('the import never waited on the member lock');
 }
 const memberRows = async (userId: string) =>
   (
@@ -344,7 +343,7 @@ describe('the import\'s pre-write: a race, and failures before and after it', ()
     let importing: ReturnType<SyncCaller['importMfcExport']>;
     try {
       importing = u.importMfcExport({ csvText: mfcCsv([row(n), row(hit)]), exportDate: '2026-12-02' });
-      await lockTried(db.admin, lock);
+      await lockWaited();
       // Another import of the member, which looked n up before the spine knew it, commits ph(n) as its row base.
       await lock.query("INSERT INTO import_row_base (user_id, mfc_id, head_id, kind, count, fields, import_number) VALUES ($1, $2, $3, 'owned', 1, '{}', 1)", [u.userId, n, ph('mfc', n)]);
       await lock.query('COMMIT');

@@ -304,7 +304,8 @@ describe('U3-2: one import is enough, and the lock is short', () => {
     // Set-based: a few dozen statements under the lock for 86,000 events, where the per-event loop
     // sent two an event. Counted, so it holds on any runner.
     expect(lockHeld).toHaveLength(1);
-    expect(lockStatements[0]!).toBeLessThan(100);
+    // Five portions of about 20 statements each, and what the import reads and writes once.
+    expect(lockStatements[0]!).toBeLessThan(150);
     // The plan's time bounds (U3-2 B4), only when asked for (U3_2_TIMING=1) on a quiet machine: the
     // lock measured 5.8 s at a load average of about 7, but 9 to 17 s at 14 to 36, so the clock
     // fails a busy runner while the statement count above still holds the change.
