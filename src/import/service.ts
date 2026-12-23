@@ -13,11 +13,18 @@
 //      imp/mfc/import last (sync.proto rule 7), each write versioned
 //      <server instant>#<import number>#<reserved server device> and minted above the facet's own.
 //
+// What one import may cost the other members of this process: its copies are bounded before it is
+// planned (IMPORT_LIMITS), its long loops give the event loop back every few milliseconds
+// (../platform/slices.ts), and a member has one import running at a time, a second one being refused
+// before it takes a pooled connection. Another process's import or Push of the member is met at the
+// user's lock, for IMPORT_LOCK_TIMEOUT_MS at most.
+//
 // Refused with FAILED_PRECONDITION before anything is written: an export whose row the spine now
 // resolves to another figure than the one its row base names (a merge or a move), and a conflict a
 // FAVOR preference would settle. Not built yet: divergence items, align-MFC entries and their
 // acknowledgements, and the replay of a late edit, which ./holds.ts holds instead. The answers to
 // the items this import raises are applied in Push (./answers.ts).
+import { createSecretKey, type KeyObject } from 'node:crypto';
 import { create } from '@bufbuild/protobuf';
 import { Code, ConnectError, type ConnectRouter, type HandlerContext } from '@connectrpc/connect';
 import {
@@ -36,6 +43,7 @@ import {
 import type { SpineCatalog } from '../connect/catalog.js';
 import { kCallerDevice, kCallerSubject } from '../connect/identity.js';
 import { errorCause } from '../platform/errorCause.js';
+import { each, inSlices } from '../platform/slices.js';
 import {
   FeedTransaction,
   LOCK_NOT_AVAILABLE,
@@ -49,22 +57,36 @@ import {
   transaction,
   type SyncPool,
 } from '../sync/store.js';
-import { aliasOf, aliasState, heldPlaceholders } from './alias.js';
+import { KeyedSerialiser, QueueFull } from '../sync/serialise.js';
+import { aliasOfSteps, aliasSteps, heldSteps } from './alias.js';
 import { DEFAULT_DEMAND_DAILY_QUOTA, recordDemand } from './demand.js';
 import { knownHeads, recordKnown } from './known.js';
 import { importOccId } from './occ.js';
-import { decideRows, isPlaceholderOf, labelWrites } from './placeholder.js';
-import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport } from './plan.js';
-import { frameBefores, type FrameBefore } from './replay.js';
+import { decideRowsSteps, isPlaceholderOf, labelSteps } from './placeholder.js';
+import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planSteps } from './plan.js';
+import { frameSteps, type FrameBefore } from './replay.js';
 import { resolveMfcIds } from './resolve.js';
-import { readExport, type ExportError, type ExportRow } from './rows.js';
-import { lastImportNumber, lastSettled, placeholderBases, readImportState, recordRun, saveBases, saveExportRows } from './store.js';
+import { exportSteps, type ExportError, type ExportRow } from './rows.js';
+import { holdsMoreFacetsThan, lastImportNumber, lastSettled, placeholderBases, readImportState, recordRun, saveBases, saveExportRows } from './store.js';
 import { importVersion, writeVersion } from './version.js';
 
 /** import.proto ImportMfcExportRequest.csv_text: at most 2 MiB of UTF-8. */
 export const MAX_CSV_BYTES = 2 * 1024 * 1024;
 /** The import waits this long for its user's lock, then answers UNAVAILABLE, as a Push does. */
 export const IMPORT_LOCK_TIMEOUT_MS = 5_000;
+export interface ImportLimits {
+  /** Copies the planned rows state, a row of Count 0 counting as one. */
+  copies: number;
+  /** Copy facets the member already holds, removed copies included: what the import reads into memory. */
+  heldFacets: number;
+}
+/**
+ * The most one import works on. A real list is about 1,000 rows of Count 1 to 3, and the placeholder
+ * budget (./placeholder.ts) already allows 40,000 copies, so `copies` is that; `heldFacets` is the
+ * same copies with their four facets (origin, head, status, filing), so a list at the limit can be
+ * imported again. Rows past the placeholder budget are not planned and do not count.
+ */
+export const IMPORT_LIMITS: ImportLimits = Object.freeze({ copies: 40_000, heldFacets: 160_000 });
 const SITE = 'mfc';
 /** Passes (lookup, pre-write, transaction) an import makes while its known ids keep missing under the lock; then UNAVAILABLE. */
 export const KNOWN_PASSES = 3;
@@ -83,6 +105,8 @@ export interface ImportRoutesDeps {
   lockTimeoutMs?: number;
   /** NEW MFC ids a member's imports may queue a UTC day (DEMAND_DAILY_QUOTA, ./demand.ts); unset = the default. */
   demandQuota?: number;
+  /** Unset = IMPORT_LIMITS. */
+  limits?: ImportLimits;
   /** The app's logger: an unexpected failure's cause (../platform/errorCause.ts). Unset = silent. */
   log?: ImportLog;
 }
@@ -104,11 +128,16 @@ function checkExportDate(value: string, now: Date): void {
   }
 }
 
-function readRows(csvText: string): ExportRow[] {
+const amount = (n: number): string => n.toLocaleString('en-US');
+
+/** The copies the planned rows state. A row of Count 0 is a figure to decide all the same: it counts as one. */
+const statedCopies = (rows: readonly { count: number }[]): number => rows.reduce((n, r) => n + Math.max(1, r.count), 0);
+
+async function readRows(csvText: string): Promise<ExportRow[]> {
   try {
-    return readExport(csvText);
+    return await inSlices(exportSteps(csvText));
   } catch (err) {
-    // readExport throws ExportError and nothing else: the CSV reader's faults are wrapped in it.
+    // exportSteps throws ExportError and nothing else: the CSV reader's faults are wrapped in it.
     throw invalid((err as ExportError).message);
   }
 }
@@ -117,6 +146,11 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
   const now = deps.now ?? (() => new Date());
   const lockTimeoutMs = deps.lockTimeoutMs ?? IMPORT_LOCK_TIMEOUT_MS;
   const demandQuota = deps.demandQuota ?? DEFAULT_DEMAND_DAILY_QUOTA;
+  const limits = deps.limits ?? IMPORT_LIMITS;
+  // One key object for every occurrence id (./occ.ts).
+  const occKey = deps.occIdKey === null ? null : createSecretKey(deps.occIdKey);
+  /** The members with an import running here. */
+  const running = new KeyedSerialiser(1);
 
   const importMfcExport = async (req: ImportMfcExportRequest, ctx: HandlerContext): Promise<ImportMfcExportResponse> => {
     const userId = ctx.values.get(kCallerSubject);
@@ -124,12 +158,20 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
     if (userId === null || ctx.values.get(kCallerDevice) === null) {
       throw new ConnectError('the import needs an authenticated, device-bound caller', Code.Unauthenticated);
     }
-    const key = deps.occIdKey;
+    const key = occKey;
     if (key === null) throw new ConnectError('the MFC import is not configured', Code.Unavailable);
     if (Buffer.byteLength(req.csvText, 'utf8') > MAX_CSV_BYTES) throw invalid('csv_text is over 2 MiB');
     checkExportDate(req.exportDate, now());
+    try {
+      return await running.run(userId, () => importRows(req, userId, key));
+    } catch (err) {
+      if (err instanceof QueueFull) throw new ConnectError('an import of yours is still running: retry once it is done', Code.Unavailable);
+      throw err;
+    }
+  };
 
-    const rows = readRows(req.csvText);
+  const importRows = async (req: ImportMfcExportRequest, userId: string, key: KeyObject): Promise<ImportMfcExportResponse> => {
+    const rows = await readRows(req.csvText);
     const asked = rows.filter((r) => r.reason === undefined).map((r) => r.id!);
     // The spine lookup stays outside the user's lock; what it means for each row depends on the row
     // bases, so the rows are decided under the lock (./placeholder.ts). The member's placeholder bases
@@ -151,6 +193,9 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
     const write = async (tx: Parameters<Parameters<typeof transaction>[1]>[0]): Promise<ImportMfcExportResponse> => {
       await boundLockWaits(tx, lockTimeoutMs);
       await lockUser(tx, userId);
+      if (await holdsMoreFacetsThan(tx, userId, limits.heldFacets)) {
+        throw new ConnectError(`this collection holds more copies than an import can take in (about ${amount(limits.copies)})`, Code.FailedPrecondition);
+      }
       const importNumber = (await lastImportNumber(tx, userId)) + 1;
       const read = await readImportState(tx, userId);
       // INV-K under the lock: each id the import now decides as ph(N) with its real head R must be in
@@ -164,21 +209,25 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
         const recorded = await knownHeads(tx, owed.map(([id]) => id));
         if (owed.some(([id, R]) => recorded.get(id) !== R)) throw NOT_RECORDED;
       }
-      const decided = decideRows(rows, heads, read.rowBases);
+      const decided = await inSlices(decideRowsSteps(rows, heads, read.rowBases));
       const { unresolved } = decided;
+      const stated = statedCopies(decided.rows);
+      if (stated > limits.copies) throw invalid(`this export states ${amount(stated)} copies; one import takes at most ${amount(limits.copies)}`);
       // A placeholder whose id the spine now knows is one figure with its real head (./alias.ts).
-      const alias = aliasOf(decided.rows, read.rowBases, heads, heldPlaceholders(read));
+      const alias = await inSlices(aliasOfSteps(decided.rows, read.rowBases, heads, await inSlices(heldSteps(read))));
       // Which head of each such figure an import settled last: its field base is MFC's last statement.
       const state = { ...read, settled: await lastSettled(tx, userId, [...new Set([...alias.keys(), ...alias.values()])]) };
-      const plan = planImport({
-        state,
-        rows: decided.rows,
-        keepIds: decided.keepIds,
-        importNumber,
-        exportDate: req.exportDate,
-        occId: (mfcId, ordinal) => importOccId(key, userId, mfcId, ordinal),
-        alias,
-      });
+      const plan = await inSlices(
+        planSteps({
+          state,
+          rows: decided.rows,
+          keepIds: decided.keepIds,
+          importNumber,
+          exportDate: req.exportDate,
+          occId: (mfcId, ordinal) => importOccId(key, userId, mfcId, ordinal),
+          alias,
+        }),
+      );
       if (plan.beyond.length > 0) {
         throw new ConnectError(
           `this export has rows the spine now resolves to another figure (a merge or a move), touching ${plan.beyond.length} figure(s); importing those is not built yet`,
@@ -196,21 +245,21 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
 
       const version = importVersion((await serverNow(tx)).iso, importNumber);
       const feed = new FeedTransaction();
-      const labels = labelWrites(decided.created, state.facets, req.exportDate);
+      const labels = await inSlices(labelSteps(decided.created, state.facets, req.exportDate));
       // A figure value is written above the newest of the figure's heads, so the import's value shows.
-      const seen = aliasState(state, alias);
+      const seen = await inSlices(aliasSteps(state, alias));
       // Set-based (IMPORT-FILL U3-2): the feed and state the per-event applyEvent loop wrote, in a
       // few statements, so the lock a sibling device's Push waits on is held for about a second.
       await applyEvents(
         tx,
         userId,
-        [...plan.writes, ...labels].map((w) => ({ ...w, version: writeVersion(version, seen.facets.get(w.facetKey)?.version) })),
+        await inSlices(each([...plan.writes, ...labels], (w) => ({ ...w, version: writeVersion(version, seen.facets.get(w.facetKey)?.version) }))),
         feed,
       );
       // Each figure as the import found it: a late edit is replayed against it (./replay.ts). Each other
       // head of an aliased figure the import decided gets a frame row naming the figure, so an edit made
       // under it is late on that figure too.
-      const before = frameBefores(state, plan.figures, plan.exportRows, alias);
+      const before = await inSlices(frameSteps(state, plan.figures, plan.exportRows, alias));
       const beyond = new Set(plan.beyond);
       const settled = new Set(plan.settled);
       const others = [...alias].filter(([, S]) => !beyond.has(S));
@@ -250,8 +299,8 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       const review = plan.pending.map(item(FIGURE_ITEM_PREFIX, [ImportAnswer.KEEP, ImportAnswer.TAKE, ImportAnswer.PER_COPY]));
       return create(ImportMfcExportResponseSchema, {
         resolved: decided.spineResolved,
-        unresolved: unresolved.map(({ row, reason }) =>
-          create(UnresolvedMfcRowSchema, { mfcId: row.rawId, status: row.rawStatus, line: row.line, reason }),
+        unresolved: await inSlices(
+          each(unresolved, ({ row, reason }) => create(UnresolvedMfcRowSchema, { mfcId: row.rawId, status: row.rawStatus, line: row.line, reason })),
         ),
         added: plan.stats.added,
         moved: plan.stats.moved,

@@ -7,10 +7,11 @@
 // edit made after a revision's import and before the revision, which its device had not seen, is
 // held when it REACTS to the result the revision withdrew. ./holds.ts runs these in a Push.
 import { SERVER_DEVICE_ID, compareVersion, parseVersion } from '@figurecollecting/fc-api-contract';
+import { finish, type Steps } from '../platform/slices.js';
 import type { Facet } from '../sync/store.js';
 import { FIELDS, KINDS, bytewise, stable, View, type CopyBase, type OccIdOf, type Value } from './figure.js';
-import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport, type FigureItem, type ImportState, type KeptCopy, type Plan, type Row } from './plan.js';
-import { NO_ALIAS, aliasState, membersOf, type Alias } from './alias.js';
+import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, groupBy, planImport, type FigureItem, type ImportState, type KeptCopy, type Plan, type Row } from './plan.js';
+import { NO_ALIAS, aliasSteps, membersOf, type Alias } from './alias.js';
 import type { Field } from './rows.js';
 
 /** S as it stood just before an import: what a late edit is replayed against (import_frame.before). */
@@ -55,26 +56,32 @@ export interface Revision {
   after: Summary;
 }
 
-const groupByHead = (rows: Iterable<Row>, canon: (head: string) => string): Map<string, Row[]> => {
-  const out = new Map<string, Row[]>();
-  for (const r of rows) out.set(canon(r.head), [...(out.get(canon(r.head)) ?? []), r]);
-  return out;
-};
-
 /** Each figure an import decides, as the state it read had it. */
-export function frameBefores(own: ImportState, figures: readonly string[], rows: readonly Row[], alias: Alias = NO_ALIAS): Map<string, FrameBefore> {
+export const frameBefores = (own: ImportState, figures: readonly string[], rows: readonly Row[], alias: Alias = NO_ALIAS): Map<string, FrameBefore> =>
+  finish(frameSteps(own, figures, rows, alias));
+
+/** frameBefores, pausing after each figure. */
+export function* frameSteps(own: ImportState, figures: readonly string[], rows: readonly Row[], alias: Alias): Steps<Map<string, FrameBefore>> {
   // Rows, row bases, copy bases and keeps are kept as they are (the replay applies the alias again);
   // the copies and S's field bases are those of S's whole figure.
-  const st = aliasState(own, alias);
+  const st = yield* aliasSteps(own, alias);
   const canon = (head: string): string => alias.get(head) ?? head;
   const members = membersOf(alias);
-  const v = new View(st);
+  const v = yield* View.steps(st);
   const byOrigin = new Map<string, string[]>();
-  for (const [occ, c] of v.copies) if (c.origin !== null) byOrigin.set(c.origin.id, [...(byOrigin.get(c.origin.id) ?? []), occ]);
-  const rowsOf = groupByHead(rows, canon);
-  const basesOf = groupByHead(own.rowBases.values(), canon);
+  for (const [occ, c] of v.copies) {
+    yield;
+    if (c.origin === null) continue;
+    const same = byOrigin.get(c.origin.id);
+    if (same === undefined) byOrigin.set(c.origin.id, [occ]);
+    else same.push(occ);
+  }
+  const rowsOf = groupBy(rows, (r) => canon(r.head));
+  const basesOf = groupBy(own.rowBases.values(), (r) => canon(r.head));
+  const keptOf = groupBy(own.kept, ([, k]) => canon(k.head));
   const out = new Map<string, FrameBefore>();
   for (const S of figures) {
+    yield;
     const exp = rowsOf.get(S) ?? [];
     const rowBases = basesOf.get(S) ?? [];
     const ids = new Set([...exp, ...rowBases].map((r) => r.id));
@@ -88,7 +95,7 @@ export function frameBefores(own: ImportState, figures: readonly string[], rows:
       }),
       fieldBases: [...(st.fieldBases.get(S) ?? new Map<Field, Value | null>())],
       item: st.items.get(S) ?? null,
-      kept: [...own.kept].filter(([, k]) => canon(k.head) === S),
+      kept: keptOf.get(S) ?? [],
       occs,
       ...(members.has(S) ? { alias: members.get(S)! } : {}),
     });

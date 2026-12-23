@@ -51,7 +51,9 @@ export const REGISTRY: GuardEntry[] = [
   // ── import state and writes (src/import/store.ts) ───────────────────────────────────────────
   // The import reads the user's whole state: rows returned are the work, a few buffers each.
   read('importStore.readImportState.facets', /^SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = \$1 AND \(facet_key LIKE 'occ\/%' OR/),
-  read('importStore.rowBases', /^SELECT mfc_id, head_id, kind, count, fields FROM import_row_base WHERE user_id = \$1( AND head_id = \$2)?$/),
+  // The limit on what the read above brings in: counts to one past it.
+  read('importStore.holdsMoreFacetsThan', /^SELECT count\(\*\)::integer AS n FROM \(SELECT 1 FROM facet_state WHERE user_id = \$1 AND facet_key LIKE 'occ\/%' LIMIT \$2\) AS held$/),
+  read('importStore.rowBases',/^SELECT mfc_id, head_id, kind, count, fields FROM import_row_base WHERE user_id = \$1( AND head_id = \$2)?$/),
   read('importStore.copyBases', /^SELECT occ_id, head_id, kind, import_removed FROM import_copy_base WHERE user_id = \$1( AND occ_id = ANY\(\$2::uuid\[\]\))?$/),
   read('importStore.fieldBases', /^SELECT head_id, field, value FROM import_field_base WHERE user_id = \$1( AND head_id = \$2)?$/),
   read('importStore.items', /^SELECT head_id, rev, raised_import, side, comps FROM import_figure_item WHERE user_id = \$1( AND head_id = \$2)?$/),

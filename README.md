@@ -43,7 +43,7 @@ npm start        # node dist/server.js
 | `SERVICE_VERSION` | `unknown` | the commit the image was built from, stamped by the image build (CI passes `github.sha`); reported as `version` on every log line and `service.version` on every span |
 | `DATABASE_URL` | unset | full DSN; when unset the discrete `PG*` variables are used |
 | `PGHOST` `PGPORT` `PGUSER` `PGPASSWORD` `PGDATABASE` | libpq defaults | discrete connection settings |
-| `PG_POOL_MAX` | `10` | pool size |
+| `PG_POOL_MAX` | `10` | connections in all: one is `/healthz`'s own, the rest are the pool |
 | `PGSSLMODE` | unset | `disable` \| `require` \| `verify-full`; production uses `verify-full` |
 | `PGSSLROOTCERT` | unset | path to the CA PEM for `verify-full` (contents are read, not the path) |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | unset | the collector's **OTLP gRPC** endpoint (`http://<host>:4317`); falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`. Unset means nothing is exported; spans still record, so log lines keep their `trace_id`. An HTTP collector (`:4318`) is not supported |
@@ -890,6 +890,13 @@ frames, bases and pending figure items; `0006_import_reimport.sql` which copies
 an import removed, the knowing keeps and the latest export's rows). Each write
 is versioned `<server instant>#<import number>#<server device>` above the
 facet's own and displayed at the export date, UTC.
+
+One import plans at most 40,000 copies (`IMPORT_LIMITS`; INVALID_ARGUMENT past
+it) for a member who holds at most 160,000 copy facets (FAILED_PRECONDITION past
+it), both checked before planning. Its long loops run in 10 ms slices
+(`src/platform/slices.ts`), so other requests are answered meanwhile. A member
+has one import running per process: a second is refused (UNAVAILABLE) before it
+takes a pooled connection.
 
 Every figure is decided against its bases (import.proto THE FIGURE DECISION,
 `src/import/figure.ts`): MFC's Count changes are split into transitions and

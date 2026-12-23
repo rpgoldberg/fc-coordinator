@@ -36,7 +36,8 @@ import {
   type Row,
   type Value,
 } from './figure.js';
-import { NO_ALIAS, aliasState, membersOf, type Alias } from './alias.js';
+import { NO_ALIAS, aliasSteps, membersOf, type Alias } from './alias.js';
+import { finish, type Steps } from '../platform/slices.js';
 import type { Field, Kind } from './rows.js';
 import { render, type Listed, type Write } from './writes.js';
 
@@ -134,11 +135,19 @@ export interface Plan {
 const sameRow = (a: Row | undefined, b: Row): boolean =>
   a !== undefined && a.head === b.head && a.kind === b.kind && a.count === b.count && stable(a.fields) === stable(b.fields);
 
-const group = (rows: Iterable<Row>): Map<string, Row[]> => {
-  const out = new Map<string, Row[]>();
-  for (const r of rows) out.set(r.head, [...(out.get(r.head) ?? []), r]);
+/** `items` by key, each group in the order given. */
+export function groupBy<T>(items: Iterable<T>, keyOf: (item: T) => string): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const x of items) {
+    const key = keyOf(x);
+    const same = out.get(key);
+    if (same === undefined) out.set(key, [x]);
+    else same.push(x);
+  }
   return out;
-};
+}
+
+const group = (rows: Iterable<Row>): Map<string, Row[]> => groupBy(rows, (r) => r.head);
 
 const digest = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 32);
 
@@ -159,25 +168,30 @@ const countsEqual = (final: ReadonlyMap<string, string>, exp: readonly Row[]): b
   KINDS.every((k) => [...final.values()].filter((x) => x === k).length === exp.filter((r) => r.kind === k).reduce((n, r) => n + r.count, 0));
 
 /**
- * The knowing keeps of S that end: every one when the counts are equal as the decision leaves
+ * The knowing keeps of S (`kept`) that end: every one when the counts are equal as the decision leaves
  * them, else each copy no longer live at its kind on S, or given a live base (MFC counts it again).
  */
-export function keptEnding(st: ImportState, S: string, exp: readonly Row[], final: ReadonlyMap<string, string>, bases: ReadonlyMap<string, CopyBase>): string[] {
-  const kept = [...st.kept].filter(([, k]) => k.head === S);
+function keptEnding(kept: readonly (readonly [string, KeptCopy])[], exp: readonly Row[], final: ReadonlyMap<string, string>, bases: ReadonlyMap<string, CopyBase>): string[] {
+  if (kept.length === 0) return [];
   const equal = countsEqual(final, exp);
   return kept
     .filter(([occ, k]) => equal || final.get(occ) !== k.kind || (bases.get(occ)?.kind ?? OUT) !== OUT)
     .map(([occ]) => occ);
 }
 
-export function planImport(input: PlanInput): Plan {
+/** The plan in one go: one figure's, or a test's. An import takes it in slices (planSteps). */
+export const planImport = (input: PlanInput): Plan => finish(planSteps(input));
+
+/** The plan, pausing after each figure: a member's list is planned while others are served. */
+export function* planSteps(input: PlanInput): Steps<Plan> {
   const { importNumber, exportDate, occId } = input;
   // A placeholder's figure is decided whole, under S (./alias.ts); rows keep their own head when saved.
   const alias = input.alias ?? NO_ALIAS;
   const members = membersOf(alias);
   const canon = (head: string): string => alias.get(head) ?? head;
-  const st = aliasState(input.state, alias);
-  const v = new View(st);
+  const st = yield* aliasSteps(input.state, alias);
+  const v = yield* View.steps(st);
+  const keptOf = groupBy(st.kept, ([, k]) => k.head);
   const shown = { edited_at: `${exportDate}T00:00:00Z`, tz: 'UTC' };
   const plan: Plan = {
     writes: [],
@@ -204,20 +218,28 @@ export function planImport(input: PlanInput): Plan {
   });
   const own = [...input.rows, ...standing];
   plan.exportRows = [...own].sort(byId);
+  yield;
   const original = new Map(own.map((r) => [r.id, r]));
   const asS = (r: Row): Row => (alias.has(r.head) ? { ...r, head: canon(r.head) } : r);
+  yield;
   const rowsOf = group(own.map(asS));
+  yield;
   const basesOf = group(st.rowBases.values());
+  yield;
   const resolvedOf = group(input.rows.map(asS));
   // A row whose base names another head was merged or moved by the spine: both figures wait.
   const moved = new Set<string>();
   for (const r of input.rows) {
+    yield;
     const base = input.state.rowBases.get(r.id);
     if (base !== undefined && base.head !== r.head) moved.add(canon(r.head)).add(canon(base.head));
   }
   const heads = [...new Set([...rowsOf.keys(), ...basesOf.keys()])].sort(bytewise);
+  /** The payload of each figure item this import keeps or raises, by head. */
+  const raised = new Map<string, string>();
 
   for (const S of heads) {
+    yield;
     plan.figures.push(S);
     if (moved.has(S)) {
       plan.beyond.push(S);
@@ -245,12 +267,13 @@ export function planImport(input: PlanInput): Plan {
       const item: FigureItem = keep ? existing : { head: S, rev: `i${importNumber}.${digest(side)}`, raised: importNumber, side, comps: d.comps };
       if (!keep) plan.stats.conflictsRaised += 1;
       const payload = figurePayload(v, S, exp, item, d, occId);
+      raised.set(S, payload);
       const facetKey = `${FIGURE_ITEM_PREFIX}${S}`;
       const stored = st.facets.get(facetKey);
       if (stored?.op !== 'upsert' || stored.payload !== payload) plan.writes.push({ facetKey, op: 'upsert', payload });
       plan.items.set.push(item);
       plan.conflicted.push(S);
-      plan.keptGone.push(...keptEnding(st, S, exp, finalKinds(v, S, emptyEffect()), new Map()));
+      plan.keptGone.push(...keptEnding(keptOf.get(S) ?? [], exp, finalKinds(v, S, emptyEffect()), new Map()));
       continue;
     }
 
@@ -290,17 +313,17 @@ export function planImport(input: PlanInput): Plan {
     for (const [field, value] of effect.fieldBases) plan.fieldBases.push({ head: S, field, value });
     plan.rowBases.push(...exp.filter((r) => !sameRow(st.rowBases.get(r.id), r)).map((r) => original.get(r.id)!));
     plan.rowBasesGone.push(...lacked.map((r) => r.id));
-    plan.keptGone.push(...keptEnding(st, S, exp, finalKinds(v, S, effect), effect.copyBases));
+    plan.keptGone.push(...keptEnding(keptOf.get(S) ?? [], exp, finalKinds(v, S, effect), effect.copyBases));
   }
+  yield;
 
   // Pending after the import: the items this import kept or raised, and every other one standing.
   const beyond = new Set(plan.beyond);
   const decided = new Set(plan.figures.flatMap((S) => (beyond.has(S) ? [S] : [S, ...(members.get(S) ?? [])])));
-  const written = new Map(plan.writes.map((w) => [w.facetKey, w.payload]));
   const others = [...st.items.values()].filter((i) => !decided.has(i.head));
   for (const item of others.concat(plan.items.set).sort((a, b) => bytewise(a.head, b.head))) {
     const facetKey = `${FIGURE_ITEM_PREFIX}${item.head}`;
-    plan.pending.push({ head: item.head, rev: item.rev, payload: written.get(facetKey) ?? st.facets.get(facetKey)!.payload });
+    plan.pending.push({ head: item.head, rev: item.rev, payload: raised.get(item.head) ?? st.facets.get(facetKey)!.payload });
   }
   return plan;
 }

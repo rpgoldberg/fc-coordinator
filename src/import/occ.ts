@@ -1,10 +1,14 @@
 // import.proto OCCURRENCE IDS: a copy the import creates at ordinal k of MFC row `mfcId` is
 // importOccIdFromMac(HMAC-SHA256(key, "{user_id}:mfc:{mfc_id}:{k}")). The key is the
 // coordinator's alone: it is read once from the environment and never logged or sent.
-import { createHmac } from 'node:crypto';
+import { createHmac, type KeyObject } from 'node:crypto';
 import { importOccIdFromMac, mfcImportOccName } from '@figurecollecting/fc-api-contract';
 
-export function importOccId(key: Uint8Array, userId: string, mfcId: string, ordinal: number): string {
+/**
+ * The same id for the key's bytes or a KeyObject made of them. A caller that mints many passes the
+ * object: with bytes, Node makes one for every id, about five times the work of the id itself.
+ */
+export function importOccId(key: Uint8Array | KeyObject,userId: string, mfcId: string, ordinal: number): string {
   return importOccIdFromMac(createHmac('sha256', key).update(mfcImportOccName(userId, mfcId, ordinal)).digest());
 }
 

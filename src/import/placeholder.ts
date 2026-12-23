@@ -19,6 +19,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { USER_FACET_PAYLOAD_SCHEMAS } from '@figurecollecting/fc-api-contract';
+import { finish, type Steps } from '../platform/slices.js';
 import { DEMAND_ID_SHAPE, DEMAND_PRIORITY, type DemandAsk } from './demand.js';
 import type { Row } from './plan.js';
 import type { ExportRow } from './rows.js';
@@ -87,7 +88,16 @@ export interface Decided {
  * always; a row whose base names ph(id) keeps ph(id) (BASE RULE); a row with no spine head and no
  * base becomes ph(id) within the budget; a row with no spine head and a REAL base stands on it.
  */
-export function decideRows(rows: readonly ExportRow[], heads: ReadonlyMap<string, string>, bases: ReadonlyMap<string, Row>, budget: Budget = PLACEHOLDER_BUDGET): Decided {
+export const decideRows = (rows: readonly ExportRow[], heads: ReadonlyMap<string, string>, bases: ReadonlyMap<string, Row>, budget: Budget = PLACEHOLDER_BUDGET): Decided =>
+  finish(decideRowsSteps(rows, heads, bases, budget));
+
+/** decideRows, pausing after each row. */
+export function* decideRowsSteps(
+  rows: readonly ExportRow[],
+  heads: ReadonlyMap<string, string>,
+  bases: ReadonlyMap<string, Row>,
+  budget: Budget = PLACEHOLDER_BUDGET,
+): Steps<Decided> {
   let members = [...bases.values()].filter((b) => isPlaceholderOf(b.head, b.id)).length;
   let created = 0;
   let copies = 0;
@@ -120,10 +130,14 @@ export function decideRows(rows: readonly ExportRow[], heads: ReadonlyMap<string
   // The budget is spent Owned first, then Ordered, then Wished, each in line order (U3-2), so where
   // it bites the member's own figures are the ones held; what is decided is reported in line order.
   const verdicts = new Map<ExportRow, Verdict>();
-  for (const r of [...rows].sort((a, b) => DEMAND_PRIORITY[a.kind] - DEMAND_PRIORITY[b.kind])) verdicts.set(r, decide(r));
+  for (const r of [...rows].sort((a, b) => DEMAND_PRIORITY[a.kind] - DEMAND_PRIORITY[b.kind])) {
+    yield;
+    verdicts.set(r, decide(r));
+  }
 
   const out: Decided = { rows: [], keepIds: [], unresolved: [], spineResolved: 0, demand: [], created: [] };
   for (const r of rows) {
+    yield;
     const v = verdicts.get(r)!;
     if ('miss' in v) {
       out.unresolved.push({ row: r, reason: v.miss });
@@ -153,12 +167,18 @@ const CONTROL = /\p{Cc}/gu;
  * and the payload is valid uf-label; cut to 200 code points. Otherwise none, never a failure. A
  * title is never logged and never kept in a base.
  */
-export function labelWrites(created: Decided['created'], facets: ReadonlyMap<string, unknown>, exportDate: string): Write[] {
-  return created.flatMap(({ head, title }) => {
+export const labelWrites = (created: Decided['created'], facets: ReadonlyMap<string, unknown>, exportDate: string): Write[] => finish(labelSteps(created, facets, exportDate));
+
+/** labelWrites, pausing after each title. */
+export function* labelSteps(created: Decided['created'], facets: ReadonlyMap<string, unknown>, exportDate: string): Steps<Write[]> {
+  const out: Write[] = [];
+  for (const { head, title } of created) {
+    yield;
     const facetKey = `uf/${head}/label`;
     const name = [...(title ?? '').replace(CONTROL, ' ').trim()].slice(0, LABEL_MAX_CODE_POINTS).join('');
-    if (name === '' || facets.has(facetKey)) return [];
+    if (name === '' || facets.has(facetKey)) continue;
     const body = { name, edited_at: `${exportDate}T00:00:00Z`, tz: 'UTC' };
-    return labelSchema(body) ? [{ facetKey, op: 'upsert' as const, payload: JSON.stringify(body) }] : [];
-  });
+    if (labelSchema(body)) out.push({ facetKey, op: 'upsert', payload: JSON.stringify(body) });
+  }
+  return out;
 }

@@ -5,7 +5,8 @@
 // gets the first of the reasons the export alone can give (invalid_id, duplicate_id,
 // invalid_count, count_over_99); no_product is the spine's to give.
 import { canonicalMfcId } from '@figurecollecting/fc-api-contract';
-import { CsvError, parseCsv } from './csv.js';
+import { finish, type Steps } from '../platform/slices.js';
+import { CsvError, csvSteps, type CsvRecord } from './csv.js';
 
 export type Kind = 'owned' | 'ordered' | 'wished';
 export type Field = 'score' | 'note' | 'wishability';
@@ -45,10 +46,13 @@ const WISHABILITY = /^[0-5]$/;
 
 const blank = (cell: string): boolean => cell.trim() === '';
 
-export function readExport(text: string): ExportRow[] {
+export const readExport = (text: string): ExportRow[] => finish(exportSteps(text));
+
+/** readExport, pausing after each row. */
+export function* exportSteps(text: string): Steps<ExportRow[]> {
   let records;
   try {
-    records = parseCsv(text);
+    records = yield* csvSteps(text);
   } catch (err) {
     throw new ExportError(`the export is not readable CSV: ${(err as CsvError).message}`);
   }
@@ -65,7 +69,7 @@ export function readExport(text: string): ExportRow[] {
   const [countAt, scoreAt, wishAt, noteAt, titleAt] = ['Count', 'Score', 'Wishability', 'Note', 'Title'].map(column) as [number, number, number, number, number];
 
   const seen = new Set<string>();
-  return records.slice(1).map(({ line, fields: cells }) => {
+  const rowOf = ({ line, fields: cells }: CsvRecord): ExportRow => {
     const cell = (at: number): string => (at < 0 ? '' : (cells[at] ?? ''));
     const refuse = (name: string, why: string): never => {
       throw new ExportError(`line ${line}: ${name} ${why}`);
@@ -91,7 +95,13 @@ export function readExport(text: string): ExportRow[] {
       seen.add(id);
     }
     return { line, rawId, rawStatus, id, kind, count, fields, ...(titleAt >= 0 ? { title: cell(titleAt) } : {}), ...(reason !== undefined ? { reason } : {}) };
-  });
+  };
+  const rows: ExportRow[] = [];
+  for (const record of records.slice(1)) {
+    yield;
+    rows.push(rowOf(record));
+  }
+  return rows;
 }
 
 function figureValues(score: string, wishability: string, note: string, refuse: (name: string, why: string) => never): FieldValues {

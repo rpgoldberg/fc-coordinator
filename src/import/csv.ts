@@ -1,6 +1,7 @@
 // CSV as MFC's export dialog writes it (import.proto ImportMfcExportRequest.csv_text): a ',' or
 // ';' delimiter, fields optionally quoted with "" for a quote inside, line breaks inside quotes,
 // and CRLF, LF or CR between records. Nothing here knows a column; ./rows.ts reads the header.
+import { finish, type Steps } from '../platform/slices.js';
 
 export interface CsvRecord {
   /** The 1-based physical line the record starts on, the header's being 1. */
@@ -34,7 +35,10 @@ export function detectDelimiter(text: string): ',' | ';' {
 }
 
 /** Every record of `text`, a leading byte-order mark and blank lines dropped. */
-export function parseCsv(text: string): CsvRecord[] {
+export const parseCsv = (text: string): CsvRecord[] => finish(csvSteps(text));
+
+/** parseCsv, pausing after each field. */
+export function* csvSteps(text: string): Steps<CsvRecord[]> {
   const body = text.startsWith('﻿') ? text.slice(1) : text;
   const delimiter = detectDelimiter(body);
   const records: CsvRecord[] = [];
@@ -89,10 +93,12 @@ export function parseCsv(text: string): CsvRecord[] {
     }
     if (i >= body.length) break;
     if (body[i] === delimiter) {
+      yield;
       fields.push(field);
       field = '';
       i += 1;
     } else if (lineBreak()) {
+      yield;
       endRecord();
       start = line;
     } else {

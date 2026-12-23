@@ -2,6 +2,7 @@
 // client it is handed, so Push can hold one transaction across them. Versions are ordered by the contract's compareVersion in
 // this process, never by SQL < or > (a locale collation is not bytewise).
 import { ACCOUNT_PREFS, accountPrefKey, canonicalInstant, compareVersion, parseVersion } from '@figurecollecting/fc-api-contract';
+import { batches, inSlices, type Steps } from '../platform/slices.js';
 
 /** sync.proto rule 6 RETENTION: the keys whose replaced value the server erases (pref/theme, pref/case, pref/recents). */
 export const ERASED_WHEN_REPLACED: ReadonlySet<string> = new Set(ACCOUNT_PREFS.map(accountPrefKey));
@@ -158,16 +159,51 @@ export async function applyEvent(
   return { applied: true, current: event };
 }
 
-/** The most events one applyEvents statement writes: bounds a statement's memory at any import size. */
-export const APPLY_CHUNK = 5_000;
+/**
+ * The most events one applyEvents statement writes: bounds a statement's memory at any import size, and
+ * how long writing out its parameters holds up every other request.
+ */
+export const APPLY_CHUNK = 2_500;
+/** The most keys one applyEvents statement reads, for the same reasons. */
+const READ_CHUNK = 10_000;
 
 const bySeq = (a: bigint, b: bigint): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/** The keys of the events, once each; refuses an account preference. Pauses after each event. */
+function* distinctKeys(events: readonly Facet[]): Steps<Set<string>> {
+  const keys = new Set<string>();
+  for (const e of events) {
+    yield;
+    if (ERASED_WHEN_REPLACED.has(e.facetKey)) throw new Error('applyEvents does not write an account preference: use applyEvent');
+    keys.add(e.facetKey);
+  }
+  return keys;
+}
+
+/**
+ * The events that win over what is `stored` (and over an earlier one of the batch), in order, and
+ * whether each is its key's last: facet_state takes that one only, once (a key twice in one
+ * statement would be 21000). Pauses after each event.
+ */
+function* newerThan(stored: Map<string, string>, events: readonly Facet[]): Steps<{ written: Facet[]; final: boolean[] }> {
+  const written: Facet[] = [];
+  const last = new Map<string, number>();
+  for (const e of events) {
+    yield;
+    const current = stored.get(e.facetKey);
+    if (current !== undefined && compareVersion(e.version, current) <= 0) continue;
+    stored.set(e.facetKey, e.version);
+    last.set(e.facetKey, written.length);
+    written.push(e);
+  }
+  return { written, final: written.map((e, i) => last.get(e.facetKey) === i) };
+}
 
 /**
  * applyEvent for many events of one server transaction, set-based (IMPORT-FILL U3-2): the same feed
  * events, in the same order, and the same facet_state as calling applyEvent for each in turn, in a
  * few statements instead of two per event. The caller holds lockUser.
- * - One read FOR UPDATE of every key; last writer wins in memory, in the given order, so a key
+ * - Every key read FOR UPDATE first; last writer wins in memory, in the given order, so a key
  *   repeated in the batch is written again only when the repeat is newer, as the loop would.
  * - seq: numbers taken from feed_event_seq and handed out sorted, in the given order. Never left to
  *   the order an INSERT ... SELECT happens to evaluate nextval in, which Postgres does not promise.
@@ -177,33 +213,24 @@ const bySeq = (a: bigint, b: bigint): number => (a < b ? -1 : a > b ? 1 : 0);
  * Returns how many events were written.
  */
 export async function applyEvents(tx: SqlClient, userId: string, events: readonly Facet[], feed: FeedTransaction, chunk = APPLY_CHUNK): Promise<number> {
-  if (events.some((e) => ERASED_WHEN_REPLACED.has(e.facetKey))) {
-    throw new Error('applyEvents does not write an account preference: use applyEvent');
-  }
   if (events.length === 0) return 0;
-  const { rows } = await tx.query<{ facet_key: string; version: string }>(
-    'SELECT facet_key, version FROM facet_state WHERE user_id = $1 AND facet_key = ANY($2::text[]) FOR UPDATE',
-    [userId, [...new Set(events.map((e) => e.facetKey))]],
-  );
-  const stored = new Map(rows.map((r) => [r.facet_key, r.version]));
-  const written: Facet[] = [];
-  for (const e of events) {
-    const current = stored.get(e.facetKey);
-    if (current !== undefined && compareVersion(e.version, current) <= 0) continue;
-    stored.set(e.facetKey, e.version);
-    written.push(e);
+  const stored = new Map<string, string>();
+  for (const keys of batches([...(await inSlices(distinctKeys(events)))], READ_CHUNK)) {
+    const { rows } = await tx.query<{ facet_key: string; version: string }>(
+      'SELECT facet_key, version FROM facet_state WHERE user_id = $1 AND facet_key = ANY($2::text[]) FOR UPDATE',
+      [userId, keys],
+    );
+    for (const r of rows) stored.set(r.facet_key, r.version);
   }
+  const { written, final } = await inSlices(newerThan(stored, events));
   if (written.length === 0) return 0;
-  const seqs = (
-    await tx.query<{ seq: string }>("SELECT nextval('feed_event_seq')::text AS seq FROM generate_series(1, $1::integer)", [written.length])
-  ).rows
-    .map((r) => BigInt(r.seq))
-    .sort(bySeq)
-    .map(String);
+  // Each statement's numbers are all above the last one's, so the parts sorted are the whole sorted.
+  const seqs: string[] = [];
+  for (const part of batches(written, READ_CHUNK)) {
+    const { rows } = await tx.query<{ seq: string }>("SELECT nextval('feed_event_seq')::text AS seq FROM generate_series(1, $1::integer)", [part.length]);
+    for (const seq of rows.map((r) => BigInt(r.seq)).sort(bySeq)) seqs.push(String(seq));
+  }
   const opens = written.map((_, i) => i === 0 && feed.opens());
-  // facet_state takes each key's last event only, once (a key twice in one statement would be 21000).
-  const last = new Map(written.map((e, i) => [e.facetKey, i]));
-  const final = written.map((e, i) => last.get(e.facetKey) === i);
   // One statement a chunk writes its feed events and the state of the keys whose last event it holds,
   // so each payload crosses the wire once. The state's reference to its event is checked at the end of
   // the statement, after the CTE's insert, as in applyEvent.

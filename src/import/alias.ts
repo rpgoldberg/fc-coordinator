@@ -20,6 +20,7 @@
 // and saves them with their own head. Nothing is ever re-keyed: the import writes under S, the app
 // keeps writing where it does.
 import { compareVersion } from '@figurecollecting/fc-api-contract';
+import { finish, type Steps } from '../platform/slices.js';
 import type { Facet } from '../sync/store.js';
 import { FIELDS, bytewise, type Row, type Value } from './figure.js';
 import type { ImportState } from './plan.js';
@@ -43,12 +44,16 @@ export function phOf(id: string): string | null {
  * row N the spine resolves joins its placeholder's figure whenever this set names ph(N), whatever
  * head the row itself names (a row MFC dropped and re-listed after the spine learned N has none).
  */
-export function heldPlaceholders(st: ImportState): Set<string> {
+export const heldPlaceholders = (st: ImportState): Set<string> => finish(heldSteps(st));
+
+/** heldPlaceholders, pausing after each facet. */
+export function* heldSteps(st: ImportState): Steps<Set<string>> {
   const out = new Set<string>();
   const add = (head: string | undefined): void => {
     if (head !== undefined && unph(head) !== null) out.add(head);
   };
   for (const [key, f] of st.facets) {
+    yield;
     const m = /^(?:uf|imp\/mfc\/figure|imp\/mfc\/change)\/([^/]+)/.exec(key);
     if (m !== null) add(m[1]);
     else if (OCC_HEAD.test(key) && f.op === 'upsert') add((JSON.parse(f.payload) as { head_id?: string }).head_id);
@@ -66,11 +71,20 @@ export function heldPlaceholders(st: ImportState): Set<string> {
  * whose placeholder ph(N) the row names or the member holds anything under (`held`), the group of R,
  * decided under S as the header says.
  */
-export function aliasOf(rows: readonly Row[], bases: ReadonlyMap<string, Row>, heads: ReadonlyMap<string, string>, held: ReadonlySet<string> = new Set()): Map<string, string> {
+export const aliasOf = (rows: readonly Row[], bases: ReadonlyMap<string, Row>, heads: ReadonlyMap<string, string>, held: ReadonlySet<string> = new Set()): Map<string, string> =>
+  finish(aliasOfSteps(rows, bases, heads, held));
+
+/** aliasOf, pausing after each row. */
+export function* aliasOfSteps(rows: readonly Row[], bases: ReadonlyMap<string, Row>, heads: ReadonlyMap<string, string>, held: ReadonlySet<string>): Steps<Map<string, string>> {
   const all = [...rows, ...bases.values()];
-  const importHeads = new Set(all.map((r) => r.head));
+  const importHeads = new Set<string>();
+  for (const r of all) {
+    yield;
+    importHeads.add(r.head);
+  }
   const groups = new Map<string, Set<string>>();
   for (const r of all) {
+    yield;
     // The spine's head now; for a row base the export dropped and so not asked about, the real head it
     // names (a placeholder re-listed after the learn and dropped again keeps its group).
     const real = heads.get(r.id) ?? (unph(r.head) === null ? r.head : undefined);
@@ -98,7 +112,10 @@ export function membersOf(alias: Alias): Map<string, string[]> {
 const OCC_HEAD = /^occ\/[^/]+\/head$/;
 
 /** The state as the import decides on it: every head of a group read as its S (see the header). */
-export function aliasState(st: ImportState, alias: Alias): ImportState {
+export const aliasState = (st: ImportState, alias: Alias): ImportState => finish(aliasSteps(st, alias));
+
+/** aliasState, pausing after each facet and each figure. */
+export function* aliasSteps(st: ImportState, alias: Alias): Steps<ImportState> {
   if (alias.size === 0) return st;
   /** `x` with its head read as S, or `x` itself when its head is its own figure. */
   const asS = <T extends { head: string }>(x: T): T => {
@@ -107,6 +124,7 @@ export function aliasState(st: ImportState, alias: Alias): ImportState {
   };
   const facets = new Map<string, Facet>(st.facets);
   for (const [key, f] of st.facets) {
+    yield;
     if (!OCC_HEAD.test(key) || f.op !== 'upsert') continue;
     const body = JSON.parse(f.payload) as { head_id: string };
     const S = alias.get(body.head_id);
@@ -114,6 +132,7 @@ export function aliasState(st: ImportState, alias: Alias): ImportState {
   }
   const fieldBases = new Map<string, ReadonlyMap<Field, Value | null>>(st.fieldBases);
   for (const [S, members] of membersOf(alias)) {
+    yield;
     const heads = [S, ...members];
     const merged = new Map<Field, Value | null>();
     for (const field of FIELDS) {

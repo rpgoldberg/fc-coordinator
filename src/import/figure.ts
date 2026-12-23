@@ -4,6 +4,7 @@
 // item, with the REALIGN that follows it. A figure is its spine survivor; a head the spine merged
 // or a row it moved is not decided here (./plan.ts names those in `beyond`), so a figure is one
 // head and its rows are the rows resolving to it.
+import { finish, type Steps } from '../platform/slices.js';
 import type { Facet } from '../sync/store.js';
 import type { Field, FieldValues, Kind } from './rows.js';
 
@@ -120,9 +121,29 @@ export interface Copy {
 export class View {
   readonly copies = new Map<string, Copy>();
   private readonly byHead = new Map<string, Set<string>>();
+  /** Each figure's copies in occ-id order, once asked for. */
+  private readonly sorted = new Map<string, readonly string[]>();
+  /** The ordinals the copies of each row hold. */
+  private readonly ordinals = new Map<string, Set<number>>();
 
-  constructor(readonly st: FigureState) {
+  constructor(
+    readonly st: FigureState,
+    filled = true,
+  ) {
+    if (filled) finish(this.fill());
+  }
+
+  /** The view, pausing after each facet: an import reads every copy the member holds. */
+  static *steps(st: FigureState): Steps<View> {
+    const v = new View(st, false);
+    yield* v.fill();
+    return v;
+  }
+
+  private *fill(): Steps<void> {
+    const { st } = this;
     for (const facet of st.facets.values()) {
+      yield;
       const m = /^occ\/([^/]+)\/(head|status|origin|collection)$/.exec(facet.facetKey);
       if (m === null) continue;
       const copy = this.copy(m[1]!);
@@ -135,10 +156,18 @@ export class View {
       else copy.origin = { id: value!.native_id, ordinal: value!.ordinal };
     }
     for (const [occ, base] of st.copyBases) {
+      yield;
       this.copy(occ);
       this.index(base.head, occ);
     }
-    for (const [occ, c] of this.copies) if (c.head !== null) this.index(c.head, occ);
+    for (const [occ, c] of this.copies) {
+      yield;
+      if (c.head !== null) this.index(c.head, occ);
+      if (c.origin === null) continue;
+      const held = this.ordinals.get(c.origin.id);
+      if (held === undefined) this.ordinals.set(c.origin.id, new Set([c.origin.ordinal]));
+      else held.add(c.origin.ordinal);
+    }
   }
 
   private copy(occ: string): Copy {
@@ -158,8 +187,10 @@ export class View {
   }
 
   /** The copies of S: its head is S, or its base's is. In occ-id order. */
-  copiesOf(S: string): string[] {
-    return [...(this.byHead.get(S) ?? [])].sort(bytewise);
+  copiesOf(S: string): readonly string[] {
+    let copies = this.sorted.get(S);
+    if (copies === undefined) this.sorted.set(S, (copies = [...(this.byHead.get(S) ?? [])].sort(bytewise)));
+    return copies;
   }
 
   curKind(occ: string, S: string): KindOrOut {
@@ -186,13 +217,9 @@ export class View {
     return this.st.fieldBases.get(S)?.get(f) ?? null;
   }
 
-  /** The lowest ordinal of row `id` that no copy holds and `taken` does not list. */
-  ordinal(id: string, taken: ReadonlySet<number>): number {
-    const used = new Set(taken);
-    for (const c of this.copies.values()) if (c.origin?.id === id) used.add(c.origin.ordinal);
-    let n = 1;
-    while (used.has(n)) n += 1;
-    return n;
+  /** Whether a copy holds ordinal `n` of row `id`. */
+  holdsOrdinal(id: string, n: number): boolean {
+    return this.ordinals.get(id)?.has(n) === true;
   }
 }
 
@@ -224,47 +251,69 @@ export function transitionsOf(M: Counts, B: Counts): Transition[] {
 }
 
 const kindsOf = (t: Transition): KindOrOut[] => t.filter((k) => k !== OUT);
-const shareKind = (a: Transition, b: Transition): boolean => kindsOf(a).some((k) => kindsOf(b).includes(k));
+/** Whether a transition of one list and one of the other name the same kind. */
+const shareKind = (a: readonly Transition[], b: readonly Transition[]): boolean => {
+  const named = new Set(a.flatMap(kindsOf));
+  return b.some((t) => kindsOf(t).some((k) => named.has(k)));
+};
 
 /** A copy's working state while a decision or an answer simulates its writes. */
 class Work {
-  readonly cur: Map<string, KindOrOut>;
+  readonly cur = new Map<string, KindOrOut>();
   readonly removed = new Set<string>();
   readonly restored = new Set<string>();
   readonly created: Created[] = [];
-  private readonly made = new Map<string, Set<number>>();
+  /** Live copies by kind and origin row, created ones included. */
+  private readonly alive = new Map<string, number>();
+  /** Per row, the ordinal after the last one given: the lower ones are all held or given. */
+  private readonly next = new Map<string, number>();
 
   constructor(
     readonly v: View,
     readonly S: string,
     readonly cs: readonly string[],
   ) {
-    this.cur = new Map(cs.map((c) => [c, v.curKind(c, S)]));
+    for (const c of cs) {
+      const k = v.curKind(c, S);
+      this.cur.set(c, k);
+      this.tally(v.copies.get(c)!.origin?.id, k, 1);
+    }
+  }
+
+  private tally(id: string | undefined, k: KindOrOut, by: 1 | -1): void {
+    if (id !== undefined) this.alive.set(`${k}/${id}`, (this.alive.get(`${k}/${id}`) ?? 0) + by);
   }
 
   /** The live copies of kind k whose origin is row `id`, created ones included. */
   live(id: string, k: Kind): number {
-    const existing = this.cs.filter((c) => this.cur.get(c) === k && this.v.copies.get(c)!.origin?.id === id).length;
-    return existing + this.created.filter((c) => c.id === id && c.kind === k).length;
+    return this.alive.get(`${k}/${id}`) ?? 0;
   }
 
-  create(row: Row, kind: Kind, occId: OccIdOf): Created {
-    const taken = this.made.get(row.id) ?? new Set<number>();
-    const ordinal = this.v.ordinal(row.id, taken);
-    this.made.set(row.id, taken.add(ordinal));
-    const c: Created = { occ: occId(row.id, ordinal), id: row.id, ordinal, head: this.S, kind };
-    this.created.push(c);
-    return c;
+  /** Give copy c the kind k. */
+  set(c: string, k: KindOrOut): void {
+    const id = this.v.copies.get(c)!.origin?.id;
+    this.tally(id, this.cur.get(c)!, -1);
+    this.cur.set(c, k);
+    this.tally(id, k, 1);
+  }
+
+  /** A new copy of `row`, at its lowest ordinal that no copy holds. */
+  create(row: Row, kind: Kind, occId: OccIdOf): void {
+    let ordinal = this.next.get(row.id) ?? 1;
+    while (this.v.holdsOrdinal(row.id, ordinal)) ordinal += 1;
+    this.next.set(row.id, ordinal + 1);
+    this.created.push({ occ: occId(row.id, ordinal), id: row.id, ordinal, head: this.S, kind });
+    this.tally(row.id, kind, 1);
   }
 
   remove(c: string): void {
-    this.cur.set(c, OUT);
+    this.set(c, OUT);
     this.removed.add(c);
     this.restored.delete(c);
   }
 
   restore(c: string, k: Kind): void {
-    this.cur.set(c, k);
+    this.set(c, k);
     if (!this.removed.delete(c)) this.restored.add(c);
   }
 
@@ -286,17 +335,56 @@ const removalOrder =
     Number(v.copies.get(a)!.origin === null) - Number(v.copies.get(b)!.origin === null) || bytewise(b, a);
 
 /**
+ * The copies a decision takes from, by kind, the next one last. Conversions take the lowest occ id;
+ * every removal comes after them, and takes in removal order.
+ */
+class Pools {
+  private readonly of: Record<Kind, string[]> = { owned: [], ordered: [], wished: [] };
+  private readonly leaving = new Set<Kind>();
+
+  constructor(private readonly v: View) {}
+
+  /** Add a copy; the caller adds the highest occ id first. */
+  add(c: string, k: Kind): void {
+    this.of[k].push(c);
+  }
+
+  lowest(k: Kind): string | undefined {
+    return this.of[k].pop();
+  }
+
+  leaver(k: Kind): string | undefined {
+    if (!this.leaving.has(k)) {
+      const order = removalOrder(this.v);
+      this.of[k].sort((a, b) => order(b, a));
+      this.leaving.add(k);
+    }
+    return this.of[k].pop();
+  }
+}
+
+/**
  * MATERIALIZE, on the copies the app left unchanged (base equal to current state), for each MFC
- * transition left.
+ * transition left, in the order transitionsOf gives them: conversions, then removals, then arrivals.
+ * Each step takes the next of a prepared list, so a decision costs its copies plus its transitions.
  */
 function materialize(v: View, S: string, exp: readonly Row[], B: Counts, Lm: readonly Transition[], occId: OccIdOf): Work {
   const cs = v.copiesOf(S);
   const w = new Work(v, S, cs);
-  const unchanged = new Set(cs.filter((c) => v.baseKind(c, S) === v.curKind(c, S)));
+  const pools = new Pools(v);
+  const based = zero();
+  for (const c of [...cs].reverse()) {
+    const base = v.baseKind(c, S);
+    if (base === OUT) continue;
+    based[base] += 1;
+    if (base === v.curKind(c, S)) pools.add(c, base);
+  }
   const P = zero();
-  for (const k of KINDS) P[k] = Math.max(0, B[k] - cs.filter((c) => v.baseKind(c, S) === k).length);
-  const used = new Set<string>();
-  const free = (c: string) => unchanged.has(c) && !used.has(c);
+  for (const k of KINDS) P[k] = Math.max(0, B[k] - based[k]);
+  // For the arrivals, once every removal is made: the copies one may restore, the next one last, and
+  // the rows of each kind with the first that may still lack a copy (a row's live copies only grow).
+  let restorable: string[] | undefined;
+  const lacking = new Map<Kind, { rows: Row[]; at: number }>();
 
   for (const [x, y] of Lm) {
     if (x !== OUT && y !== OUT) {
@@ -309,33 +397,30 @@ function materialize(v: View, S: string, exp: readonly Row[], B: Counts, Lm: rea
       // MATCHING leaves one: every copy based x that the app changed is paired (an unpaired one
       // would share x with this transition, a conflict), so MFC's transitions from x left number
       // at most x's placeholders and unchanged copies. Only the dry run for removals skips.
-      const c = cs.find((o) => free(o) && w.cur.get(o) === x)!;
-      used.add(c);
-      w.cur.set(c, y);
+      w.set(pools.lowest(x)!, y);
     } else if (y === OUT) {
       if (P[x as Kind] > 0) {
         P[x as Kind] -= 1;
         continue;
       }
-      const c = cs.filter((o) => free(o) && w.cur.get(o) === x).sort(removalOrder(v))[0];
+      const c = pools.leaver(x as Kind);
       // A conflict's dry run for its removals (A COPY KEPT AGAINST MFC'S REMOVAL) may find none.
-      if (c === undefined) continue;
-      used.add(c);
-      w.remove(c);
+      if (c !== undefined) w.remove(c);
     } else {
       // The lowest-id copy an import removed that is still unchanged, removed by this decision included.
-      const c = cs.find(
-        (o) => w.cur.get(o) === OUT && v.copies.get(o)!.head === S && (w.removed.has(o) || (free(o) && v.removedByImport(o))),
-      );
+      restorable ??= cs
+        .filter((o) => w.cur.get(o) === OUT && v.copies.get(o)!.head === S && (w.removed.has(o) || (v.baseKind(o, S) === OUT && v.removedByImport(o))))
+        .reverse();
+      const c = restorable.pop();
       if (c !== undefined) {
-        used.add(c);
         w.restore(c, y);
         continue;
       }
-      const rows = exp.filter((r) => r.kind === y);
+      let l = lacking.get(y);
+      if (l === undefined) lacking.set(y, (l = { rows: exp.filter((r) => r.kind === y), at: 0 }));
+      while (l.at < l.rows.length && l.rows[l.at]!.count - w.live(l.rows[l.at]!.id, y) <= 0) l.at += 1;
       // Some row of kind y exists: d_y > 0 means MFC counts y on a row of S.
-      const r = rows.find((row) => row.count - w.live(row.id, y) > 0) ?? rows[0]!;
-      w.create(r, y, occId);
+      w.create(l.rows[l.at] ?? l.rows[0]!, y, occId);
     }
   }
   return w;
@@ -408,24 +493,32 @@ export function decide(v: View, S: string, exp: readonly Row[], baseRows: readon
     for (const c of cs) if (v.baseKind(c, S) !== v.curKind(c, S)) atCurrent(counts, c);
   } else {
     const app = cs.filter((c) => v.baseKind(c, S) !== v.curKind(c, S)).map((c) => ({ occ: c, t: [v.baseKind(c, S), v.curKind(c, S)] as Transition }));
+    // The app's copies by transition, the next one to pair last.
+    const waiting = new Map<string, string[]>();
+    for (const a of [...app].reverse()) {
+      const same = waiting.get(a.t.join());
+      if (same === undefined) waiting.set(a.t.join(), [a.occ]);
+      else same.push(a.occ);
+    }
     const paired = new Set<string>();
     for (const m of transitionsOf(M, B)) {
-      const a = app.find((x) => !paired.has(x.occ) && x.t[0] === m[0] && x.t[1] === m[1]);
-      if (a === undefined) Lm.push(m);
-      else paired.add(a.occ);
+      const occ = waiting.get(m.join())?.pop();
+      if (occ === undefined) Lm.push(m);
+      else paired.add(occ);
     }
     const La = app.filter((x) => !paired.has(x.occ));
     for (const c of paired) atCurrent(counts, c);
     if (Lm.length === 0) {
       comps.counts = 'matched+app-only';
-    } else if (!La.some((a) => Lm.some((m) => shareKind(a.t, m)))) {
+    } else if (!shareKind(La.map((a) => a.t), Lm)) {
       comps.counts = 'apply';
       counts = mergeEffects(counts, workEffect(materialize(v, S, exp, B, Lm, occId), S));
     } else {
       comps.counts = 'conflict';
     }
   }
-  const removals = [...materialize(v, S, exp, B, Lm.filter((t) => t[1] === OUT), occId).removed];
+  const leaving = Lm.filter((t) => t[1] === OUT);
+  const removals = leaving.length === 0 ? [] : [...materialize(v, S, exp, B, leaving, occId).removed];
 
   // The fields, each on its own, against each row's own base.
   const fields = new Map<Field, Effect>();
@@ -524,30 +617,44 @@ export function takeEffect(v: View, S: string, exp: readonly Row[], found: Comps
   const w = new Work(v, S, cs);
   const M = zero();
   for (const r of exp) M[r.kind] += r.count;
-  const tracked = cs.filter((c) => v.baseKind(c, S) !== OUT);
-  // The user's own live copies: take never changes them, but each counts toward MFC's Count of its kind.
-  const own = cs.filter((c) => !tracked.includes(c) && w.cur.get(c) !== OUT);
-  const count = (k: Kind) => tracked.filter((c) => w.cur.get(c) === k).length + w.created.filter((c) => c.kind === k).length;
-  const live = (k: Kind) => count(k) + own.filter((c) => w.cur.get(c) === k).length;
+  const tracked = (c: string): boolean => v.baseKind(c, S) !== OUT;
+  // The tracked live copies by kind, restored and created ones included, and the user's own: take
+  // never changes those, but each counts toward MFC's Count of its kind. A kind that receives a copy
+  // is below MFC's Count, so none is ever taken from it again: the pools hold every copy to take.
+  const count = zero();
+  const own = zero();
+  const pools = new Pools(v);
+  for (const c of [...cs].reverse()) {
+    const k = w.cur.get(c)!;
+    if (k === OUT) continue;
+    if (tracked(c)) {
+      count[k] += 1;
+      pools.add(c, k);
+    } else {
+      own[k] += 1;
+    }
+  }
+  const live = (k: Kind) => count[k] + own[k];
   for (const [x, y] of CONVERSIONS) {
-    while (count(x) > M[x] && live(y) < M[y]) w.cur.set(tracked.find((c) => w.cur.get(c) === x)!, y);
+    for (; count[x] > M[x] && live(y) < M[y]; count[x] -= 1, count[y] += 1) w.set(pools.lowest(x)!, y);
   }
   for (const x of KINDS) {
-    while (count(x) > M[x]) w.remove(tracked.filter((c) => w.cur.get(c) === x).sort(removalOrder(v))[0]!);
+    for (; count[x] > M[x]; count[x] -= 1) w.remove(pools.leaver(x)!);
   }
+  const out = cs.filter((c) => w.cur.get(c) === OUT && v.copies.get(c)!.head === S);
+  const removed = out.filter((c) => !tracked(c) && v.removedByImport(c));
   for (const y of KINDS) {
-    while (live(y) < M[y]) {
-      const out = cs.filter((c) => w.cur.get(c) === OUT && v.copies.get(c)!.head === S);
-      const c =
-        out.find((o) => tracked.includes(o) && v.baseKind(o, S) === y) ??
-        out.find((o) => tracked.includes(o)) ??
-        out.find((o) => v.removedByImport(o) && !tracked.includes(o));
-      if (c === undefined) break;
-      if (!tracked.includes(c)) tracked.push(c);
+    if (live(y) >= M[y]) continue;
+    const mine = out.filter(tracked);
+    for (const c of [...mine.filter((o) => v.baseKind(o, S) === y), ...mine, ...removed]) {
+      if (live(y) >= M[y]) break;
+      // Restored a moment ago: as this kind (a copy may be listed twice), or as an earlier one.
+      if (w.cur.get(c) !== OUT) continue;
       w.restore(c, y);
+      count[y] += 1;
     }
     const row = exp.filter((r) => r.kind === y).sort(byId)[0];
-    while (live(y) < M[y]) w.create(row!, y, occId);
+    for (; live(y) < M[y]; count[y] += 1) w.create(row!, y, occId);
   }
   const e = workEffect(w, S);
   for (const f of FIELDS) {
