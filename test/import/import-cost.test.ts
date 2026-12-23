@@ -118,24 +118,48 @@ describe('the limit on the copies of one import', () => {
     ok(await a.via(h).importMfcExport({ csvText: csv([[1, 3], [2, 3], [3, 1]]), exportDate: DATE }));
     const res = await a.importMfcExport({ csvText: csv([[1, 3]]), exportDate: DATE });
     expect(res).toMatchObject({ ok: false, code: 'failed_precondition' });
+    expect(res.ok ? '' : res.message).toBe('this collection holds more copies than an import can take in, copies removed earlier included');
     expect(await held(a.userId)).toMatchObject({ imports: 3, copies: 7 });
+  });
+
+  it('the copies an import would add: up to the held limit they are imported, one more is refused, and the member can still import', async () => {
+    const a = await SyncCaller.enrol(small);
+    ok(await a.importMfcExport({ csvText: csv([[1, 2], [2, 2]]), exportDate: DATE }));
+    // Four copies held. A removed copy stays held, so three new figures in the place of one are one copy too many.
+    const res = await a.importMfcExport({ csvText: csv([[1, 2], [3, 1], [4, 1], [5, 1]]), exportDate: DATE });
+    expect(res).toMatchObject({ ok: false, code: 'failed_precondition' });
+    expect(res.ok ? '' : res.message).toBe('with this export the collection would hold more copies than an import can take in, copies removed earlier included');
+    expect(await held(a.userId)).toMatchObject({ imports: 1, copies: 4 });
+    ok(await a.importMfcExport({ csvText: csv([[1, 2], [3, 1], [4, 1]]), exportDate: DATE }));
+    expect(ok(await a.importMfcExport({ csvText: csv([[1, 2], [3, 1], [4, 1]]), exportDate: DATE }))).toMatchObject({ unchanged: 3 });
+    expect(await held(a.userId)).toMatchObject({ imports: 3, copies: 4 });
   });
 });
 
 describe('planning gives the event loop back', () => {
-  it('each long loop of an import of 200 figures may pause at least once a figure', async () => {
+  it('each long loop of an import of 200 figures at Count 3 may pause at every item it goes through', async () => {
     const a = await SyncCaller.enrol(h);
     const file = list(200_000, 200, 3);
-    sliced.length = 0;
-    ok(await a.importMfcExport({ csvText: file, exportDate: DATE }));
+    /** One import, and the most pauses one run of `steps` offered while it ran in slices. */
+    const run = async (): Promise<(steps: unknown) => number> => {
+      sliced.length = 0;
+      ok(await a.importMfcExport({ csvText: file, exportDate: DATE }));
+      const seen = [...sliced];
+      return (steps) => Math.max(0, ...seen.filter((s) => s.work instanceof (steps as new () => object)).map((s) => s.pauses));
+    };
+    const [rows, copies, facets] = [200, 600, 1_800];
+    const first = await run();
+    expect(first(exportSteps)).toBeGreaterThanOrEqual(4 * rows); // two commas and a line break a line, then the row
+    expect(first(decideRowsSteps)).toBeGreaterThanOrEqual(2 * rows); // the budget, then the verdict
+    expect(first(aliasOfSteps)).toBeGreaterThanOrEqual(2 * rows);
+    expect(first(planSteps)).toBeGreaterThanOrEqual(2 * rows); // the row's head, then the figure
+    expect(first(frameSteps)).toBeGreaterThanOrEqual(rows);
+    expect(first(each)).toBeGreaterThanOrEqual(facets); // each write's version
     // Again, now that the member holds 600 copies: what reads the state has something to read.
-    expect(ok(await a.importMfcExport({ csvText: file, exportDate: DATE }))).toMatchObject({ unchanged: 200 });
-    /** The most pauses one run of `steps` offered while it ran in slices. */
-    const pauses = (steps: unknown): number =>
-      Math.max(0, ...sliced.filter((s) => s.work instanceof (steps as new () => object)).map((s) => s.pauses));
-    for (const steps of [exportSteps, decideRowsSteps, heldSteps, aliasOfSteps, planSteps, frameSteps, each]) {
-      expect(pauses(steps), steps.name).toBeGreaterThanOrEqual(200);
-    }
+    const again = await run();
+    expect(again(heldSteps)).toBeGreaterThanOrEqual(facets);
+    expect(again(planSteps)).toBeGreaterThanOrEqual(facets + 2 * copies + 2 * rows);
+    expect(again(frameSteps)).toBeGreaterThanOrEqual(facets + 3 * copies + rows);
   }, 120_000);
 });
 

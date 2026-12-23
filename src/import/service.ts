@@ -66,8 +66,9 @@ import { decideRowsSteps, isPlaceholderOf, labelSteps } from './placeholder.js';
 import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planSteps } from './plan.js';
 import { frameSteps, type FrameBefore } from './replay.js';
 import { resolveMfcIds } from './resolve.js';
+import type { Row } from './figure.js';
 import { exportSteps, type ExportError, type ExportRow } from './rows.js';
-import { holdsMoreFacetsThan, lastImportNumber, lastSettled, placeholderBases, readImportState, recordRun, saveBases, saveExportRows } from './store.js';
+import { copyFacetsHeld, lastImportNumber, lastSettled, placeholderBases, readImportState, recordRun, saveBases, saveExportRows } from './store.js';
 import { importVersion, writeVersion } from './version.js';
 
 /** import.proto ImportMfcExportRequest.csv_text: at most 2 MiB of UTF-8. */
@@ -77,16 +78,19 @@ export const IMPORT_LOCK_TIMEOUT_MS = 5_000;
 export interface ImportLimits {
   /** Copies the planned rows state, a row of Count 0 counting as one. */
   copies: number;
-  /** Copy facets the member already holds, removed copies included: what the import reads into memory. */
+  /** Copy facets the member holds, removed copies and those this import adds included: what an import reads into memory. */
   heldFacets: number;
 }
 /**
  * The most one import works on. A real list is about 1,000 rows of Count 1 to 3, and the placeholder
  * budget (./placeholder.ts) already allows 40,000 copies, so `copies` is that; `heldFacets` is the
- * same copies with their four facets (origin, head, status, filing), so a list at the limit can be
- * imported again. Rows past the placeholder budget are not planned and do not count.
+ * same copies with the three facets an import writes for each. An import that would take the
+ * member past it is refused, so importing does not by itself lock a member out. Rows past the
+ * placeholder budget are not planned and do not count. Measured at the limit in a 512 MB scope: under
+ * 100 ms of CPU between two turns of the event loop and under 300 MB (99,000 copies: 11 s and 343 MB
+ * before, and the same file again ran out of memory).
  */
-export const IMPORT_LIMITS: ImportLimits = Object.freeze({ copies: 40_000, heldFacets: 160_000 });
+export const IMPORT_LIMITS: ImportLimits = Object.freeze({ copies: 40_000, heldFacets: 120_000 });
 const SITE = 'mfc';
 /** Passes (lookup, pre-write, transaction) an import makes while its known ids keep missing under the lock; then UNAVAILABLE. */
 export const KNOWN_PASSES = 3;
@@ -131,7 +135,15 @@ function checkExportDate(value: string, now: Date): void {
 const amount = (n: number): string => n.toLocaleString('en-US');
 
 /** The copies the planned rows state. A row of Count 0 is a figure to decide all the same: it counts as one. */
-const statedCopies = (rows: readonly { count: number }[]): number => rows.reduce((n, r) => n + Math.max(1, r.count), 0);
+const statedCopies = (rows: readonly Row[]): number => rows.reduce((n, r) => n + Math.max(1, r.count), 0);
+
+/** What an import writes for a copy it creates: its origin, head and status. */
+const FACETS_A_COPY = 3;
+/** The copies the rows state beyond their bases: about what the import will create. */
+const addedCopies = (rows: readonly Row[], bases: ReadonlyMap<string, Row>): number => rows.reduce((n, r) => n + Math.max(0, r.count - (bases.get(r.id)?.count ?? 0)), 0);
+
+const tooManyHeld = (what: string): ConnectError =>
+  new ConnectError(`${what} more copies than an import can take in, copies removed earlier included`, Code.FailedPrecondition);
 
 async function readRows(csvText: string): Promise<ExportRow[]> {
   try {
@@ -193,9 +205,8 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
     const write = async (tx: Parameters<Parameters<typeof transaction>[1]>[0]): Promise<ImportMfcExportResponse> => {
       await boundLockWaits(tx, lockTimeoutMs);
       await lockUser(tx, userId);
-      if (await holdsMoreFacetsThan(tx, userId, limits.heldFacets)) {
-        throw new ConnectError(`this collection holds more copies than an import can take in (about ${amount(limits.copies)})`, Code.FailedPrecondition);
-      }
+      const held = await copyFacetsHeld(tx, userId, limits.heldFacets);
+      if (held > limits.heldFacets) throw tooManyHeld('this collection holds');
       const importNumber = (await lastImportNumber(tx, userId)) + 1;
       const read = await readImportState(tx, userId);
       // INV-K under the lock: each id the import now decides as ph(N) with its real head R must be in
@@ -213,6 +224,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       const { unresolved } = decided;
       const stated = statedCopies(decided.rows);
       if (stated > limits.copies) throw invalid(`this export states ${amount(stated)} copies; one import takes at most ${amount(limits.copies)}`);
+      if (held + FACETS_A_COPY * addedCopies(decided.rows, read.rowBases) > limits.heldFacets) throw tooManyHeld('with this export the collection would hold');
       // A placeholder whose id the spine now knows is one figure with its real head (./alias.ts).
       const alias = await inSlices(aliasOfSteps(decided.rows, read.rowBases, heads, await inSlices(heldSteps(read))));
       // Which head of each such figure an import settled last: its field base is MFC's last statement.

@@ -65,16 +65,13 @@ const FIELD_BASES = 'SELECT head_id, field, value FROM import_field_base WHERE u
 const ITEMS = 'SELECT head_id, rev, raised_import, side, comps FROM import_figure_item WHERE user_id = $1';
 const KEPT = 'SELECT occ_id, head_id, kind FROM import_kept_copy WHERE user_id = $1';
 
-/**
- * Whether the user holds more than `most` copy facets: what readImportState would bring into memory.
- * Counts no further than one past `most`.
- */
-export async function holdsMoreFacetsThan(tx: SqlClient, userId: string, most: number): Promise<boolean> {
+/** The copy facets the user holds, what readImportState brings into memory: counted no further than one past `most`. */
+export async function copyFacetsHeld(tx: SqlClient, userId: string, most: number): Promise<number> {
   const { rows } = await tx.query<{ n: number }>(
     `SELECT count(*)::integer AS n FROM (SELECT 1 FROM facet_state WHERE user_id = $1 AND facet_key LIKE 'occ/%' LIMIT $2) AS held`,
     [userId, most + 1],
   );
-  return rows[0]!.n > most;
+  return rows[0]!.n;
 }
 
 /** The user's whole state an import decides on: the facets it reads, the bases, items and keeps. */

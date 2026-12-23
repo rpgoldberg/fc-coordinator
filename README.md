@@ -892,8 +892,8 @@ is versioned `<server instant>#<import number>#<server device>` above the
 facet's own and displayed at the export date, UTC.
 
 One import plans at most 40,000 copies (`IMPORT_LIMITS`; INVALID_ARGUMENT past
-it) for a member who holds at most 160,000 copy facets (FAILED_PRECONDITION past
-it), both checked before planning. Its long loops run in 10 ms slices
+it) and takes a member to at most 120,000 copy facets, removed copies included
+(FAILED_PRECONDITION past it); both are checked before planning. Its long loops run in 10 ms slices
 (`src/platform/slices.ts`), so other requests are answered meanwhile. A member
 has one import running per process: a second is refused (UNAVAILABLE) before it
 takes a pooled connection.
