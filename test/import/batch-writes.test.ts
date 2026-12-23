@@ -15,6 +15,7 @@ import { ph } from '../../src/import/placeholder.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
 import { APPLY_CHUNK } from '../../src/sync/store.js';
 import { startFakeSpineRead, type FakeSpineRead } from '../helpers/fakeSpineRead.js';
+import { lockTried } from '../helpers/lockTries.js';
 import { DISPLAY, ok, startSyncApp, SyncCaller, type SyncApp } from '../helpers/syncClient.js';
 import { startSyncDatabase, type SyncDatabase } from '../helpers/syncDatabase.js';
 import { headFor, mfcCsv, type FixtureRow } from './fixture.js';
@@ -195,8 +196,9 @@ describe('U3-2: the import\'s set-based writes, from outside', () => {
       });
       for (let i = 0; i < 400 && (await waiters()) < 1; i += 1) await new Promise((r) => setTimeout(r, 5));
       const importing = a.importMfcExport({ csvText: mfcCsv(rows), exportDate: '2026-12-01' });
-      for (let i = 0; i < 400 && (await waiters()) < 2; i += 1) await new Promise((r) => setTimeout(r, 5));
-      expect(await waiters()).toBe(2);
+      // The Push queues for the lock; the import is turned away and tries again.
+      await lockTried(db.admin, hold);
+      expect(await waiters()).toBe(1);
       await hold.query('SELECT pg_advisory_unlock(1937337955, hashtext($1))', [a.userId]);
       const [pushed, imported] = await Promise.all([pushing, importing]);
       expect(ok(pushed).results.map((r) => r.outcome)).toEqual([PushOutcome.APPLIED]);

@@ -12,6 +12,7 @@ import {
   type Budget,
 } from './placeholder.js';
 import type { ExportRow } from './rows.js';
+import { IMPORT_LIMITS } from './service.js';
 
 const golden = JSON.parse(readFileSync(new URL('../../test/fixtures/placeholder-golden.json', import.meta.url), 'utf8')) as {
   valid: { site: 'mfc'; id: string; head: string }[];
@@ -139,8 +140,9 @@ describe('decideRows', () => {
   describe('the placeholder budget (F14), in export line order', () => {
     const small: Budget = { newPerImport: 3, copiesPerImport: 10, perMember: 5 };
 
-    it('U3-2: the real budget is 20,000 new, 40,000 copies, 20,000 a member: one import can reach the member cap', () => {
-      expect(PLACEHOLDER_BUDGET).toEqual({ newPerImport: 20_000, copiesPerImport: 40_000, perMember: 20_000 });
+    it('U3-2: the real budget is 20,000 new, 20,000 copies, 20,000 a member: one import can reach the member cap, and none passes the import\'s own limit', () => {
+      expect(PLACEHOLDER_BUDGET).toEqual({ newPerImport: 20_000, copiesPerImport: 20_000, perMember: 20_000 });
+      expect(PLACEHOLDER_BUDGET.copiesPerImport).toBeLessThanOrEqual(IMPORT_LIMITS.copies);
     });
 
     describe('U3-2: where the budget bites it is taken Owned first, then Ordered, then Wished, each in line order', () => {

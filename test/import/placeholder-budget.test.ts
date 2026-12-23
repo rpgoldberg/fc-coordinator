@@ -1,6 +1,6 @@
 // IMPORT-FILL unit 2A, F14: a hostile export cannot turn 2 MiB of junk ids into unbounded writes. The
 // placeholder budget (src/import/placeholder.ts PLACEHOLDER_BUDGET) holds an import to 20,000 new
-// placeholders and 40,000 placeholder copies (U3-2: one import reaches the 20,000 member cap), spent
+// placeholders and 20,000 placeholder copies (U3-2: one import reaches the 20,000 member cap), spent
 // Owned rows first; the rest stay unresolved. U3-2 B4 and B6: a 20,000-row first import in one go, and
 // a sibling device's Push applied while a 5,000-row import runs. Run this file under a 2 GB memory
 // cap. Real migrated Postgres, a fake SpineRead that knows no id. Never prod.
@@ -62,7 +62,7 @@ beforeAll(async () => {
   h = await startSyncApp(db.app, undefined, undefined, undefined, { import: { db: timed(db.app), spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY } });
 }, 240_000);
 
-/** How long each import transaction held its user's lock: from pg_advisory_xact_lock to COMMIT. */
+/** How long each import transaction held its user's lock: from pg_try_advisory_xact_lock (no test here contends for it) to COMMIT. */
 const lockHeld: number[] = [];
 /** How many statements each import transaction sent while it held the lock, COMMIT included. */
 const lockStatements: number[] = [];
@@ -86,7 +86,7 @@ function timed(pool: pg.Pool): pg.Pool {
             return async (text: string, values?: unknown[]) => {
               const res = await c.query(text, values);
               if (lockTakenAt > 0) lockStatements[lockStatements.length - 1]! += 1;
-              if (text.startsWith('SELECT pg_advisory_xact_lock')) {
+              if (text.startsWith('SELECT pg_try_advisory_xact_lock')) {
                 lockTakenAt = performance.now();
                 lockStatements.push(0);
               }
@@ -204,7 +204,7 @@ describe('U3-1 CHAL2 S-A: the starting window goes before the spill-over at Q < 
   }, 300_000);
 });
 
-describe('F14: the placeholder budget (U3-2 B5: 20,000 new, 40,000 copies, 20,000 a member)', () => {
+describe('F14: the placeholder budget (U3-2 B5: 20,000 new, 20,000 copies, 20,000 a member)', () => {
   it('a 2 MiB all-unknown export: 20,000 placeholders in line order, the rest unresolved, well inside the 120 s request timeout', async () => {
     const a = await SyncCaller.enrol(h);
     const file = hostile(10_000_000);
@@ -247,14 +247,14 @@ describe('F14: the placeholder budget (U3-2 B5: 20,000 new, 40,000 copies, 20,00
     expect(ms).toBeLessThan(100_000);
   }, 600_000);
 
-  it('a 2 MiB Count-99 export stops at 40,000 placeholder copies', async () => {
+  it('a 2 MiB Count-99 export stops at 20,000 placeholder copies', async () => {
     const b = await SyncCaller.enrol(h);
     const file = hostile(50_000_000, 99);
     const res = ok(await b.importMfcExport({ csvText: file.csv, exportDate: '2026-12-01' }));
-    // 404 rows of 99 = 39,996 copies; the 405th would pass 40,000.
-    expect(res).toMatchObject({ added: 404, occurrencesAdded: 39_996 });
-    expect(res.unresolved).toHaveLength(file.rows - 404);
-    expect(await held(b.userId)).toEqual({ placeholders: 404, copies: 39_996 });
+    // 202 rows of 99 = 19,998 copies; the 203rd would pass 20,000.
+    expect(res).toMatchObject({ added: 202, occurrencesAdded: 19_998 });
+    expect(res.unresolved).toHaveLength(file.rows - 202);
+    expect(await held(b.userId)).toEqual({ placeholders: 202, copies: 19_998 });
   }, 300_000);
 });
 

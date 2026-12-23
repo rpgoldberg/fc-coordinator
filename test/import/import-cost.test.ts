@@ -66,7 +66,7 @@ beforeAll(async () => {
   });
   const deps = { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY };
   h = await startSyncApp(db.app, undefined, undefined, undefined, { import: deps });
-  small = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, limits: { copies: 6, heldFacets: 18 } } });
+  small = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, lockTimeoutMs: 500, limits: { copies: 6, heldFacets: 18 } } });
 }, 240_000);
 
 afterAll(async () => {
@@ -92,12 +92,14 @@ async function held(userId: string) {
 }
 
 describe('the limit on the copies of one import', () => {
-  it('1,000 figures at Count 99 are refused before planning, and nothing is written', async () => {
+  it('1,000 figures at Count 99, sent twice, are refused before planning both times, and nothing is written', async () => {
     const a = await SyncCaller.enrol(h);
-    const res = await a.importMfcExport({ csvText: list(100_000, 1_000, 99), exportDate: DATE });
-    expect(res).toMatchObject({ ok: false, code: 'invalid_argument' });
-    expect(res.ok ? '' : res.message).toBe('this export states 99,000 copies; one import takes at most 40,000');
-    expect(await held(a.userId)).toMatchObject({ imports: 0, copies: 0 });
+    for (let time = 0; time < 2; time += 1) {
+      const res = await a.importMfcExport({ csvText: list(100_000, 1_000, 99), exportDate: DATE });
+      expect(res).toMatchObject({ ok: false, code: 'invalid_argument' });
+      expect(res.ok ? '' : res.message).toBe('this export states 99,000 copies; one import takes at most 20,000');
+      expect(await held(a.userId)).toMatchObject({ imports: 0, copies: 0 });
+    }
   }, 120_000);
 
   it('the copies stated: the limit itself is imported, one more is refused, and a row of Count 0 counts as one', async () => {
@@ -192,6 +194,46 @@ describe('one import a member at a time', () => {
     expect(ok(await theirs)).toMatchObject({ added: 2 });
     expect(ok(await other.importMfcExport({ csvText: list(1, 3), exportDate: DATE }))).toMatchObject({ unchanged: 3 });
   }, 60_000);
+
+  describe('while another process holds the member\'s lock', () => {
+    /** Hold the member's lock as an import in another process does, and import here in the meantime. */
+    const whileHeld = async (a: SyncCaller, ms: number) => {
+      const holder = await db.admin.connect();
+      let queued = 0;
+      let samples = 0;
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [0x73796e63, a.userId]);
+        const importing = a.importMfcExport({ csvText: list(1, 3), exportDate: DATE });
+        const until = performance.now() + ms;
+        while (performance.now() < until) {
+          const { rows } = await db.admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted");
+          queued += rows[0]!.n;
+          samples += 1;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        await holder.query('ROLLBACK');
+        return { res: await importing, queued, samples };
+      } finally {
+        holder.release();
+      }
+    };
+
+    it('the import waits without a connection queued on the lock, and is imported once it is free', async () => {
+      const a = await SyncCaller.enrol(h);
+      const { res, queued, samples } = await whileHeld(a, 1_000);
+      expect(samples).toBeGreaterThan(5);
+      expect(queued).toBe(0);
+      expect(ok(res)).toMatchObject({ added: 3, importNumber: 1 });
+    }, 60_000);
+
+    it('it gives up after its time with UNAVAILABLE and nothing written', async () => {
+      const a = await SyncCaller.enrol(small);
+      const { res } = await whileHeld(a, 2_000);
+      expect(res).toMatchObject({ ok: false, code: 'unavailable', message: "this user's writes are held elsewhere: retry later" });
+      expect(await held(a.userId)).toMatchObject({ imports: 0, copies: 0 });
+    }, 60_000);
+  });
 
   it('an import that fails lets the next one in', async () => {
     const a = await SyncCaller.enrol(h);

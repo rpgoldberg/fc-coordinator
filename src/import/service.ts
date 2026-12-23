@@ -17,7 +17,8 @@
 // planned (IMPORT_LIMITS), its long loops give the event loop back every few milliseconds
 // (../platform/slices.ts), and a member has one import running at a time, a second one being refused
 // before it takes a pooled connection. Another process's import or Push of the member is met at the
-// user's lock, for IMPORT_LOCK_TIMEOUT_MS at most.
+// user's lock, which is tried, never queued for: between tries the import holds no connection, and it
+// gives up after IMPORT_LOCK_TIMEOUT_MS.
 //
 // Refused with FAILED_PRECONDITION before anything is written: an export whose row the spine now
 // resolves to another figure than the one its row base names (a merge or a move), and a conflict a
@@ -25,6 +26,7 @@
 // acknowledgements, and the replay of a late edit, which ./holds.ts holds instead. The answers to
 // the items this import raises are applied in Push (./answers.ts).
 import { createSecretKey, type KeyObject } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { create } from '@bufbuild/protobuf';
 import { Code, ConnectError, type ConnectRouter, type HandlerContext } from '@connectrpc/connect';
 import {
@@ -51,10 +53,10 @@ import {
   applyEvents,
   boundLockWaits,
   feedHead,
-  lockUser,
   readFacet,
   serverNow,
   transaction,
+  tryLockUser,
   type SyncPool,
 } from '../sync/store.js';
 import { KeyedSerialiser, QueueFull } from '../sync/serialise.js';
@@ -82,20 +84,25 @@ export interface ImportLimits {
   heldFacets: number;
 }
 /**
- * The most one import works on. A real list is about 1,000 rows of Count 1 to 3, and the placeholder
- * budget (./placeholder.ts) already allows 40,000 copies, so `copies` is that; `heldFacets` is the
- * same copies with the three facets an import writes for each. An import that would take the
- * member past it is refused, so importing does not by itself lock a member out. Rows past the
- * placeholder budget are not planned and do not count. Measured at the limit in a 512 MB scope: under
- * 100 ms of CPU between two turns of the event loop and under 300 MB (99,000 copies: 11 s and 343 MB
- * before, and the same file again ran out of memory).
+ * The most one import works on. A real list is about 1,000 rows of Count 1 to 3. `copies` is chosen by
+ * measurement in a 512 MB scope: at 20,000 a turn of the event loop took at most 65 ms of CPU and the
+ * process stayed under 300 MB; at 40,000 it did not (99,000 took 11 s in one turn, and the same file
+ * again ran out of memory). It is also the member's placeholder cap (./placeholder.ts), whose rows past
+ * the budget are not planned and do not count. `heldFacets` is the same copies with their four facets
+ * (origin, head, status, filing). An import that would take the member past it is refused, so importing
+ * does not by itself lock a member out.
  */
-export const IMPORT_LIMITS: ImportLimits = Object.freeze({ copies: 40_000, heldFacets: 120_000 });
+export const IMPORT_LIMITS: ImportLimits = Object.freeze({ copies: 20_000, heldFacets: 80_000 });
 const SITE = 'mfc';
 /** Passes (lookup, pre-write, transaction) an import makes while its known ids keep missing under the lock; then UNAVAILABLE. */
 export const KNOWN_PASSES = 3;
 /** Thrown under the lock when a placeholder the import maps to its real head is not in mfc_known: the transaction rolls back. */
 const NOT_RECORDED = new Error('a known id was not recorded before the lock');
+/** Thrown when the user's lock is not free: the transaction rolls back and gives its connection up. */
+const LOCK_HELD = new Error("the user's lock is held elsewhere");
+/** Between two tries at the user's lock. */
+const LOCK_RETRY_MS = 100;
+const writesHeld = (): ConnectError => new ConnectError("this user's writes are held elsewhere: retry later", Code.Unavailable);
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 export interface ImportRoutesDeps {
@@ -204,7 +211,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
 
     const write = async (tx: Parameters<Parameters<typeof transaction>[1]>[0]): Promise<ImportMfcExportResponse> => {
       await boundLockWaits(tx, lockTimeoutMs);
-      await lockUser(tx, userId);
+      if (!(await tryLockUser(tx, userId))) throw LOCK_HELD;
       const held = await copyFacetsHeld(tx, userId, limits.heldFacets);
       if (held > limits.heldFacets) throw tooManyHeld('this collection holds');
       const importNumber = (await lastImportNumber(tx, userId)) + 1;
@@ -334,18 +341,31 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       });
     };
 
+    /** The transaction, begun again while another process holds the user's lock: it waits here, without a connection. */
+    const writeOnceFree = async (): Promise<ImportMfcExportResponse> => {
+      const until = performance.now() + lockTimeoutMs;
+      for (;;) {
+        try {
+          return await transaction(deps.db, write);
+        } catch (err) {
+          if (err !== LOCK_HELD) throw err;
+          if (performance.now() >= until) throw writesHeld();
+        }
+        await sleep(LOCK_RETRY_MS);
+      }
+    };
+
     for (let pass = 1; ; pass += 1) {
       await prepare();
       try {
-        return await transaction(deps.db, write);
+        return await writeOnceFree();
       } catch (err) {
         if (err === NOT_RECORDED) {
           if (pass < KNOWN_PASSES) continue;
           throw new ConnectError("this user's placeholders are changing: retry later", Code.Unavailable);
         }
-        if ((err as { code?: unknown }).code === LOCK_NOT_AVAILABLE) {
-          throw new ConnectError("this user's writes are held elsewhere: retry later", Code.Unavailable);
-        }
+        // A lock on a row: the user's own never waits (tryLockUser).
+        if ((err as { code?: unknown }).code === LOCK_NOT_AVAILABLE) throw writesHeld();
         throw err;
       }
     }

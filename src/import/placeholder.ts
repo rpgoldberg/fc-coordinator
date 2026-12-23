@@ -61,7 +61,7 @@ export interface Budget {
   copiesPerImport: number;
   perMember: number;
 }
-export const PLACEHOLDER_BUDGET: Budget = Object.freeze({ newPerImport: 20_000, copiesPerImport: 40_000, perMember: 20_000 });
+export const PLACEHOLDER_BUDGET: Budget = Object.freeze({ newPerImport: 20_000, copiesPerImport: 20_000, perMember: 20_000 });
 
 export interface Unresolved {
   row: ExportRow;

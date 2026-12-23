@@ -1,3 +1,4 @@
+import { createSecretKey } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
@@ -14,6 +15,11 @@ describe('importOccId', () => {
   it('mints every golden occ id from the published test key', () => {
     expect(vectors.mfcImportOccIds.length).toBeGreaterThan(2);
     for (const v of vectors.mfcImportOccIds) expect(importOccId(TEST_KEY, v.userId, v.mfcId, v.ordinal)).toBe(v.occId);
+  });
+
+  it('mints the same ids from a key object of those bytes, one object for them all', () => {
+    const key = createSecretKey(TEST_KEY);
+    for (const v of vectors.mfcImportOccIds) expect(importOccId(key, v.userId, v.mfcId, v.ordinal)).toBe(v.occId);
   });
 
   it('depends on the key', () => {

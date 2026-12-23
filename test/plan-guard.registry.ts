@@ -18,6 +18,7 @@ export const REGISTRY: GuardEntry[] = [
   { id: 'tx', match: /^(BEGIN|COMMIT|ROLLBACK)$/, kind: 'control' },
   { id: 'store.boundLockWaits', match: /^SELECT set_config\('lock_timeout', \$1, true\)$/, kind: 'control' },
   { id: 'store.lockUser', match: /^SELECT pg_advisory_xact_lock\(\$1, hashtext\(\$2\)\)$/, kind: 'control' },
+  { id: 'store.tryLockUser', match: /^SELECT pg_try_advisory_xact_lock\(\$1, hashtext\(\$2\)\) AS got$/, kind: 'control' },
   { id: 'store.serverNow', match: /^SELECT to_json\(clock_timestamp\(\)\) #>> '\{\}' AS now$/, kind: 'control' },
   { id: 'pool.probe', match: /^SELECT 1$/, kind: 'control' },
 
@@ -52,8 +53,8 @@ export const REGISTRY: GuardEntry[] = [
   // The import reads the user's whole state: rows returned are the work, a few buffers each.
   read('importStore.readImportState.facets', /^SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = \$1 AND \(facet_key LIKE 'occ\/%' OR/),
   // The limit on what the read above brings in: an index-only count of the user's own copy facets, which
-  // stops one past the limit (120,001 entries, about 3,000 buffers at the whale's 41 entries a buffer).
-  read('importStore.copyFacetsHeld', /^SELECT count\(\*\)::integer AS n FROM \(SELECT 1 FROM facet_state WHERE user_id = \$1 AND facet_key LIKE 'occ\/%' LIMIT \$2\) AS held$/, { base: 4_000, perRow: 0 }),
+  // stops one past the limit (80,001 entries, about 2,000 buffers at the whale's 41 entries a buffer).
+  read('importStore.copyFacetsHeld', /^SELECT count\(\*\)::integer AS n FROM \(SELECT 1 FROM facet_state WHERE user_id = \$1 AND facet_key LIKE 'occ\/%' LIMIT \$2\) AS held$/, { base: 3_000, perRow: 0 }),
   read('importStore.rowBases',/^SELECT mfc_id, head_id, kind, count, fields FROM import_row_base WHERE user_id = \$1( AND head_id = \$2)?$/),
   read('importStore.copyBases', /^SELECT occ_id, head_id, kind, import_removed FROM import_copy_base WHERE user_id = \$1( AND occ_id = ANY\(\$2::uuid\[\]\))?$/),
   read('importStore.fieldBases', /^SELECT head_id, field, value FROM import_field_base WHERE user_id = \$1( AND head_id = \$2)?$/),

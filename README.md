@@ -891,12 +891,14 @@ an import removed, the knowing keeps and the latest export's rows). Each write
 is versioned `<server instant>#<import number>#<server device>` above the
 facet's own and displayed at the export date, UTC.
 
-One import plans at most 40,000 copies (`IMPORT_LIMITS`; INVALID_ARGUMENT past
-it) and takes a member to at most 120,000 copy facets, removed copies included
+One import plans at most 20,000 copies (`IMPORT_LIMITS`; INVALID_ARGUMENT past
+it) and takes a member to at most 80,000 copy facets, removed copies included
 (FAILED_PRECONDITION past it); both are checked before planning. Its long loops run in 10 ms slices
 (`src/platform/slices.ts`), so other requests are answered meanwhile. A member
 has one import running per process: a second is refused (UNAVAILABLE) before it
-takes a pooled connection.
+takes a pooled connection. While another process holds the user's lock, an
+import tries it again every 100 ms, holding no connection between tries, for
+5 s at most (UNAVAILABLE).
 
 Every figure is decided against its bases (import.proto THE FIGURE DECISION,
 `src/import/figure.ts`): MFC's Count changes are split into transitions and
