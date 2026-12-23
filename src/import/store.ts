@@ -63,8 +63,11 @@ const KEPT = 'SELECT occ_id, head_id, kind FROM import_kept_copy WHERE user_id =
 const FACETS = 'SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = $1 AND facet_key = ANY($2::text[])';
 
 const occKeys = (occ: string): string[] => ['head', 'status', 'origin', 'collection'].map((f) => `occ/${occ}/${f}`);
-/** What the import and the member keep about a figure beside its copies. */
-const figureKeys = (S: string): string[] => [...['score', 'note', 'wishability'].map((f) => `uf/${S}/${f}`), `imp/mfc/figure/${S}`, `imp/mfc/change/${S}`];
+/** A figure's values and pending item. */
+const figureKeys = (S: string): string[] => [...['score', 'note', 'wishability'].map((f) => `uf/${S}/${f}`), `imp/mfc/figure/${S}`];
+const changeKey = (S: string): string => `imp/mfc/change/${S}`;
+/** An import replaces change entries and never reads one: whether each is there, and its version. */
+const CHANGES = "SELECT facet_key, version, op, '' AS payload FROM facet_state WHERE user_id = $1 AND facet_key = ANY($2::text[])";
 
 /** The figures an import decides on: their heads, and the MFC ids of their rows. */
 export interface Figures {
@@ -117,6 +120,7 @@ export async function readFiguresState(tx: SqlClient, userId: string, rowBases: 
   const addFacet = (r: FacetRow): void => st.addFacet(r);
   await batched(FACETS, occs, addFacet, occKeys);
   await batched(FACETS, new Set([...figures.heads, ...st.items.keys()]), addFacet, figureKeys);
+  await batched(CHANGES, figures.heads, addFacet, (S) => [changeKey(S)]);
   await batched(FACETS, figures.unnamed, addFacet, (S) => [labelKey(S)]);
   return { state: { ...st, rowBases }, copies: occs.size };
 }
@@ -147,7 +151,7 @@ export async function figureOccs(tx: SqlClient, userId: string, S: string, ids: 
 export async function readFigureState(tx: SqlClient, userId: string, S: string, ids: readonly string[]): Promise<ImportState> {
   const occIds = await figureOccs(tx, userId, S, ids);
   const st = new Assembly();
-  for (const r of (await tx.query<FacetRow>(FACETS, [userId, [...occIds.flatMap(occKeys), ...figureKeys(S)]])).rows) st.addFacet(r);
+  for (const r of (await tx.query<FacetRow>(FACETS, [userId, [...occIds.flatMap(occKeys), ...figureKeys(S), changeKey(S)]])).rows) st.addFacet(r);
   for (const r of (await tx.query<RowBaseRow>(`${ROW_BASES} AND head_id = $2`, [userId, S])).rows) st.addRowBase(r);
   for (const r of (await tx.query<CopyBaseRow>(`${COPY_BASES} AND occ_id = ANY($2::uuid[])`, [userId, occIds])).rows) st.addCopyBase(r);
   for (const r of (await tx.query<FieldBaseRow>(`${FIELD_BASES} AND head_id = $2`, [userId, S])).rows) st.addFieldBase(r);
@@ -197,8 +201,8 @@ export interface RunRecord {
   figures: readonly string[];
   /** The framed figures it wrote to or moved a base of. */
   settled: readonly string[];
-  /** Each framed figure as it stood just before the import. */
-  before: ReadonlyMap<string, FrameBefore>;
+  /** A framed figure as it stood just before the import: asked once for each, batch by batch. */
+  before: (S: string) => FrameBefore;
 }
 
 /**
@@ -217,11 +221,15 @@ export async function recordRun(tx: SqlClient, userId: string, run: RunRecord): 
     run.markerSeq.toString(),
   ]);
   const settled = new Set(run.settled);
-  for (const figures of batches(run.figures, SAVE_BATCH, (S) => 3 + run.before.get(S)!.occs.length)) {
+  const framed = function* (): Generator<{ S: string; before: FrameBefore }> {
+    for (const S of run.figures) yield { S, before: run.before(S) };
+  };
+  for (const frames of batches(framed(), SAVE_BATCH, (f) => 3 + f.before.occs.length)) {
+    const figures = frames.map((f) => f.S);
     await tx.query(
       `INSERT INTO import_frame (user_id, import_number, head_id, settled, before)
        SELECT $1, $2, f.h, f.h = ANY($4::uuid[]), f.before FROM unnest($3::uuid[], $5::jsonb[]) AS f(h, before)`,
-      [userId, run.importNumber, figures, figures.filter((S) => settled.has(S)), figures.map((S) => JSON.stringify(run.before.get(S)))],
+      [userId, run.importNumber, figures, figures.filter((S) => settled.has(S)), frames.map((f) => JSON.stringify(f.before))],
     );
   }
 }

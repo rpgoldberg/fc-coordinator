@@ -283,13 +283,12 @@ describe('planning gives the event loop back', () => {
     expect(first(decideRowsSteps)).toBeGreaterThanOrEqual(2 * rows); // the budget, then the verdict
     expect(first(aliasOfSteps)).toBeGreaterThanOrEqual(2 * rows);
     expect(first(planSteps)).toBeGreaterThanOrEqual(2 * rows); // the row's head, then the figure
-    expect(first(frameSteps)).toBeGreaterThanOrEqual(rows);
     expect(first(each)).toBeGreaterThanOrEqual(facets); // each write's version
     // Again, now that the member holds 600 copies: what reads the state has something to read.
     const again = await run();
     expect(again(heldSteps)).toBeGreaterThanOrEqual(facets);
     expect(again(planSteps)).toBeGreaterThanOrEqual(facets + 2 * copies + 2 * rows);
-    expect(again(frameSteps)).toBeGreaterThanOrEqual(facets + 3 * copies + rows);
+    expect(again(frameSteps)).toBeGreaterThanOrEqual(facets + 3 * copies);
   }, 120_000);
 });
 

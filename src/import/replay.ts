@@ -57,11 +57,13 @@ export interface Revision {
 }
 
 /** Each figure an import decides, as the state it read had it. */
-export const frameBefores = (own: ImportState, figures: readonly string[], rows: readonly Row[], alias: Alias = NO_ALIAS): Map<string, FrameBefore> =>
-  finish(frameSteps(own, figures, rows, alias));
+export const frameBefores = (own: ImportState, figures: readonly string[], rows: readonly Row[], alias: Alias = NO_ALIAS): Map<string, FrameBefore> => {
+  const frameOf = finish(frameSteps(own, rows, alias));
+  return new Map(figures.map((S) => [S, frameOf(S)]));
+};
 
-/** frameBefores, pausing after each figure. */
-export function* frameSteps(own: ImportState, figures: readonly string[], rows: readonly Row[], alias: Alias): Steps<Map<string, FrameBefore>> {
+/** What gives each figure its frame: an import makes one when it writes it, never all of them at once. */
+export function* frameSteps(own: ImportState, rows: readonly Row[], alias: Alias): Steps<(S: string) => FrameBefore> {
   // Rows, row bases, copy bases and keeps are kept as they are (the replay applies the alias again);
   // the copies and S's field bases are those of S's whole figure.
   const st = yield* aliasSteps(own, alias);
@@ -79,14 +81,12 @@ export function* frameSteps(own: ImportState, figures: readonly string[], rows: 
   const rowsOf = groupBy(rows, (r) => canon(r.head));
   const basesOf = groupBy(own.rowBases.values(), (r) => canon(r.head));
   const keptOf = groupBy(own.kept, ([, k]) => canon(k.head));
-  const out = new Map<string, FrameBefore>();
-  for (const S of figures) {
-    yield;
+  return (S) => {
     const exp = rowsOf.get(S) ?? [];
     const rowBases = basesOf.get(S) ?? [];
     const ids = new Set([...exp, ...rowBases].map((r) => r.id));
     const occs = [...new Set([...v.copiesOf(S), ...[...ids].flatMap((id) => byOrigin.get(id) ?? [])])].sort(bytewise);
-    out.set(S, {
+    return {
       rows: exp,
       rowBases,
       copyBases: occs.flatMap((occ): [string, CopyBase][] => {
@@ -98,9 +98,8 @@ export function* frameSteps(own: ImportState, figures: readonly string[], rows: 
       kept: keptOf.get(S) ?? [],
       occs,
       ...(members.has(S) ? { alias: members.get(S)! } : {}),
-    });
-  }
-  return out;
+    };
+  };
 }
 
 /** Device edits merge by LWW among themselves: each placed where its version is above the one there. */

@@ -55,6 +55,7 @@ export const REGISTRY: GuardEntry[] = [
   read('importStore.items', /^SELECT head_id, rev, raised_import, side, comps FROM import_figure_item WHERE user_id = \$1( AND head_id = \$2)?$/),
   read('importStore.kept', /^SELECT occ_id, head_id, kind FROM import_kept_copy WHERE user_id = \$1( AND head_id = \$2)?$/),
   read('importStore.readFigureState.facets', /^SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = \$1 AND facet_key = ANY\(\$2::text\[\]\)$/),
+  read('importStore.readFiguresState.changes', /^SELECT facet_key, version, op, '' AS payload FROM facet_state WHERE user_id = \$1 AND facet_key = ANY\(\$2::text\[\]\)$/),
   // figureOccs (C-2): the copies of S by head, by origin, by base.
   read('importStore.figureOccs', /^SELECT split_part\(facet_key, '\/', 2\) AS occ FROM facet_state WHERE user_id = \$1 AND /),
   // The same copies for an import's figures, a batch of heads at a time (readFiguresState).

@@ -97,6 +97,8 @@ export const IMPORTS_IN_LINE = 9;
 /** An import waits this long for its turn: with its own work after it, still inside the app's 120 s. */
 export const IMPORT_TURN_TIMEOUT_MS = 60_000;
 const SITE = 'mfc';
+/** Events made and written together: the import's others are not in memory as events meanwhile. */
+const EVENTS_AT_ONCE = 10_000;
 /** Passes (lookup, pre-write, transaction) an import makes while its known ids keep missing under the lock; then UNAVAILABLE. */
 export const KNOWN_PASSES = 3;
 /** Thrown under the lock when a placeholder the import maps to its real head is not in mfc_known: the transaction rolls back. */
@@ -296,23 +298,25 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       const seen = await inSlices(aliasSteps(state, alias));
       // Set-based (IMPORT-FILL U3-2): the feed and state the per-event applyEvent loop wrote, in a
       // few statements, so the lock a sibling device's Push waits on is held for about a second.
-      await applyEvents(
-        tx,
-        userId,
-        await inSlices(each([...plan.writes, ...labels], (w) => ({ ...w, version: writeVersion(version, seen.facets.get(w.facetKey)?.version) }))),
-        feed,
-      );
+      const facetsWritten = plan.writes.length + labels.length + 1;
+      for (const from of [plan.writes, labels]) {
+        // Taken out as they are written: nothing below reads them.
+        while (from.length > 0) {
+          const some = from.splice(0, EVENTS_AT_ONCE);
+          await applyEvents(tx, userId, await inSlices(each(some, (w) => ({ ...w, version: writeVersion(version, seen.facets.get(w.facetKey)?.version) }))), feed);
+        }
+      }
       // Each figure as the import found it: a late edit is replayed against it (./replay.ts). Each other
       // head of an aliased figure the import decided gets a frame row naming the figure, so an edit made
       // under it is late on that figure too.
-      const before = await inSlices(frameSteps(state, plan.figures, plan.exportRows, alias));
+      const frameOf = await inSlices(frameSteps(state, plan.exportRows, alias));
       const beyond = new Set(plan.beyond);
       const settled = new Set(plan.settled);
-      const others = [...alias].filter(([, S]) => !beyond.has(S));
+      const others = new Map([...alias].filter(([, S]) => !beyond.has(S)));
       const frames = {
-        figures: [...plan.figures, ...others.map(([m]) => m)],
-        settled: [...plan.settled, ...others.filter(([, S]) => settled.has(S)).map(([m]) => m)],
-        before: new Map([...before, ...others.map(([m, S]): [string, FrameBefore] => [m, { ...before.get(S)!, figure: S }])]),
+        figures: [...plan.figures, ...others.keys()],
+        settled: [...plan.settled, ...[...others].filter(([, S]) => settled.has(S)).map(([m]) => m)],
+        before: (S: string): FrameBefore => (others.has(S) ? { ...frameOf(others.get(S)!), figure: others.get(S)! } : frameOf(S)),
       };
       const marker = importMarkerKey(SITE);
       const previous = await readFacet(tx, userId, marker);
@@ -353,7 +357,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
         unchanged: plan.stats.unchanged,
         removed: plan.stats.removed,
         keptNewer: plan.stats.keptNewer,
-        facetsWritten: plan.writes.length + labels.length + 1,
+        facetsWritten,
         occurrencesAdded: plan.stats.occurrencesAdded,
         occurrencesStatusChanged: plan.stats.occurrencesStatusChanged,
         occurrencesRemoved: plan.stats.occurrencesRemoved,
