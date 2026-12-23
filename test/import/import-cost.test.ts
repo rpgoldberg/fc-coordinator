@@ -7,7 +7,8 @@ import { PushOutcome, SyncOp, canonicalVersion } from '@figurecollecting/fc-api-
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { aliasOfSteps } from '../../src/import/alias.js';
-import { decideRowsSteps } from '../../src/import/placeholder.js';
+import { decideRowsSteps, ph } from '../../src/import/placeholder.js';
+import { headsWithValues } from '../../src/import/store.js';
 import { planSteps } from '../../src/import/plan.js';
 import { portionSteps } from '../../src/import/portion.js';
 import { frameSteps } from '../../src/import/replay.js';
@@ -234,6 +235,28 @@ describe('what an import reads', () => {
     for (const from of [3_000, 4_000, 5_000, 6_000]) expect(await read(from)).toBe(second);
     // The first list again: its removed copies and old values are read with it, the other lists' are not.
     expect(await read(1_000)).toBeLessThan(2 * second);
+  });
+
+  it('which heads the member holds anything under: any value, deleted ones too, an item, a change entry, a field base; not a head like it', async () => {
+    const a = await SyncCaller.enrol(h);
+    const other = await SyncCaller.enrol(h);
+    const heads = ['1', '2', '3', '4', '5', '6', '7'].map((id) => ph('mfc', id));
+    const [label, refs, item, change, base, none, theirs] = heads as [string, string, string, string, string, string, string];
+    const put = async (who: SyncCaller, facetKey: string, op = 'upsert') =>
+      db.admin.query(
+        `WITH e AS (INSERT INTO feed_event (user_id, facet_key, version, op, payload, opens_txn) VALUES ($1, $2, $3, $4, $5, true) RETURNING seq)
+         INSERT INTO facet_state (user_id, facet_key, version, op, payload, seq) SELECT $1, $2, $3, $4, $5, seq FROM e`,
+        [who.userId, facetKey, canonicalVersion({ instant: new Date(), counter: 0, deviceId: who.deviceId }), op, op === 'delete' ? '' : '{}'],
+      );
+    await put(a, `uf/${label}/label`, 'delete');
+    await put(a, `uf/${refs}/refs`);
+    await put(a, `imp/mfc/figure/${item}`, 'delete');
+    await put(a, `imp/mfc/change/${change}`);
+    await db.admin.query("INSERT INTO import_field_base (user_id, head_id, field, value) VALUES ($1, $2, 'score', 'null')", [a.userId, base]);
+    // The next key after every one of this head's, and another member's value.
+    await put(a, `uf/${none}0/note`);
+    await put(other, `uf/${theirs}/note`);
+    expect([...(await headsWithValues(db.app, a.userId, heads))].sort()).toEqual([label, refs, item, change, base].sort());
   });
 
   it('no statement names or carries more than its batch', async () => {

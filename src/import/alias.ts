@@ -39,37 +39,12 @@ export function phOf(id: string): string | null {
 }
 
 /**
- * Every placeholder head the member holds anything under: a copy's head or base, a figure value, a
- * field base, a row base, an item or a change entry, a knowing keep. ph(N) is computed from N, so a
- * row N the spine resolves joins its placeholder's figure whenever this set names ph(N), whatever
- * head the row itself names (a row MFC dropped and re-listed after the spine learned N has none).
- */
-export const heldPlaceholders = (st: ImportState): Set<string> => finish(heldSteps(st));
-
-/** heldPlaceholders, pausing after each facet. */
-export function* heldSteps(st: ImportState): Steps<Set<string>> {
-  const out = new Set<string>();
-  const add = (head: string | undefined): void => {
-    if (head !== undefined && unph(head) !== null) out.add(head);
-  };
-  for (const [key, f] of st.facets) {
-    yield;
-    const m = /^(?:uf|imp\/mfc\/figure|imp\/mfc\/change)\/([^/]+)/.exec(key);
-    if (m !== null) add(m[1]);
-    else if (OCC_HEAD.test(key) && f.op === 'upsert') add((JSON.parse(f.payload) as { head_id?: string }).head_id);
-  }
-  for (const r of st.rowBases.values()) add(r.head);
-  for (const b of st.copyBases.values()) add(b.head);
-  for (const hd of st.fieldBases.keys()) add(hd);
-  for (const hd of st.items.keys()) add(hd);
-  for (const k of st.kept.values()) add(k.head);
-  return out;
-}
-
-/**
  * The alias of this import: for each row or row base whose id N the spine resolves (`heads`) to R and
- * whose placeholder ph(N) the row names or the member holds anything under (`held`), the group of R,
- * decided under S as the header says.
+ * whose placeholder ph(N) the row names or the member holds anything under, the group of R, decided
+ * under S as the header says. `held` has every placeholder head that is a copy's head or base or has a
+ * figure value, a field base, an item, a change entry or a knowing keep: ph(N) is computed from N, so
+ * the row joins its placeholder's figure whatever head it names itself (one MFC dropped and re-listed
+ * after the spine learned N names R).
  */
 export const aliasOf = (rows: readonly Row[], bases: ReadonlyMap<string, Row>, heads: ReadonlyMap<string, string>, held: ReadonlySet<string> = new Set()): Map<string, string> =>
   finish(aliasOfSteps(rows, bases, heads, held));
