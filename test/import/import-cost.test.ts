@@ -16,7 +16,7 @@ import { exportSteps } from '../../src/import/rows.js';
 import { IMPORT_LIMITS } from '../../src/import/service.js';
 import { each, type Steps } from '../../src/platform/slices.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
-import type { SyncPool } from '../../src/sync/store.js';
+import { FeedTransaction, applyEvents, type SyncPool } from '../../src/sync/store.js';
 import { startFakeSpineRead, type FakeSpineRead } from '../helpers/fakeSpineRead.js';
 import { DISPLAY, ok, startSyncApp, SyncCaller, type SyncApp } from '../helpers/syncClient.js';
 import { startSyncDatabase, type SyncDatabase } from '../helpers/syncDatabase.js';
@@ -56,7 +56,7 @@ let h: SyncApp;
 let small: SyncApp;
 /** The app that decides every figure in a portion of its own, or as few as its copies allow. */
 let single: SyncApp;
-/** The app whose imports note every statement, and take all their figures as one portion. */
+/** An app whose imports note every statement, as `small`'s do, and take all their figures as one portion. */
 let watched: SyncApp;
 /** Each statement of an import there: its text, the longest list it was given and the rows it answered. */
 const statements: { text: string; longest: number; rows: number }[] = [];
@@ -105,7 +105,7 @@ beforeAll(async () => {
   });
   const deps = { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY };
   h = await startSyncApp(db.app, undefined, undefined, undefined, { import: deps });
-  small = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, lockTimeoutMs: 500, limits: { copies: 6, copiesOnRecord: 12, portion: 3, tied: 100 } } });
+  small = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, db: watching(db.app), lockTimeoutMs: 500, limits: { copies: 6, copiesOnRecord: 12, portion: 3, tied: 100 } } });
   single = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, limits: { ...IMPORT_LIMITS, portion: 1, tied: 30 } } });
   watched = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, db: watching(db.app), limits: { ...IMPORT_LIMITS, portion: 100_000, tied: 100_000 } } });
 }, 240_000);
@@ -201,7 +201,11 @@ describe('the limit on the copies of one import', () => {
     for (const id of [1, 2, 3]) ok(await a.importMfcExport({ csvText: csv([[id, 6]]), exportDate: DATE }));
     // Six copies on record of each: two of the figures are the limit, three are past it.
     const before = await held(a.userId);
+    statements.length = 0;
     const res = await a.importMfcExport({ csvText: csv([[1, 1], [2, 1], [3, 1]]), exportDate: DATE });
+    // Refused on the copies' ids alone, thirteen of them at most: none of their facets was read.
+    expect(Math.max(...statements.map((s) => s.rows))).toBe(13);
+    expect(statements.filter((s) => s.text.startsWith('SELECT facet_key, version, op, payload'))).toEqual([]);
     expect(res).toMatchObject({ ok: false, code: 'failed_precondition' });
     expect(res.ok ? '' : res.message).toBe(
       'The figures in this file and in your last import have more than 12 copies on record, removed ones included. That is the most one import can work on. Nothing was changed. Import a shorter list.',
@@ -259,6 +263,57 @@ describe('what an import reads', () => {
     expect([...(await headsWithValues(db.app, a.userId, heads))].sort()).toEqual([label, refs, item, change, base].sort());
   });
 
+  describe('a score of the member\'s own, met by a file that states another', () => {
+    const scored = async (a: SyncCaller, head: string, score: number): Promise<void> => {
+      const basis = ok(await a.delta({ cursor: '', limit: 1_000 })).nextCursor;
+      const version = canonicalVersion({ instant: new Date(), counter: 0, deviceId: a.deviceId });
+      const res = ok(await a.push({ clientId: randomUUID(), events: [{ facetKey: `uf/${head}/score`, version, op: SyncOp.UPSERT, payload: JSON.stringify({ score, ...DISPLAY }), basis }] }));
+      expect(res.results.map((r) => r.outcome)).toEqual([PushOutcome.APPLIED]);
+    };
+    const file = (...rows: string[]): { csvText: string; exportDate: string } => ({ csvText: ['ID,Status,Count,Score', ...rows].join('\n'), exportDate: DATE });
+    const pending = (res: { review: { items: { headId: string; payload: string }[] }[] }) => res.review.flatMap((g) => g.items.map((i) => [i.headId, i.payload] as const));
+
+    it('its conflict stays pending through a file that does not name the figure any more', async () => {
+      const a = await SyncCaller.enrol(h);
+      await scored(a, headFor('951'), 3);
+      const first = ok(await a.importMfcExport(file('951,Owned,1,5/10')));
+      expect(first).toMatchObject({ conflictsRaised: 1, conflictsPending: 1 });
+      const next = ok(await a.importMfcExport(file('952,Owned,1,')));
+      expect(next).toMatchObject({ added: 1, conflictsRaised: 0, conflictsPending: 1 });
+      expect(pending(next)).toEqual(pending(first));
+    });
+
+    it('it is met under the placeholder too, once the spine knows the id, though nothing else is there', async () => {
+      const a = await SyncCaller.enrol(h);
+      unknown.add('953');
+      ok(await a.importMfcExport(file('953,Owned,0,')));
+      ok(await a.importMfcExport(file('954,Owned,1,')));
+      await scored(a, ph('mfc', '953'), 9);
+      unknown.delete('953');
+      const res = ok(await a.importMfcExport(file('953,Owned,0,5/10')));
+      expect(res).toMatchObject({ conflictsRaised: 1, conflictsPending: 1 });
+      expect(JSON.parse(pending(res)[0]![1])).toMatchObject({ fields: { score: { app: 9, mfc: 5 } } });
+    });
+  });
+
+  it('a copy the member put under a placeholder counts once the spine knows the id: the file adds none beside it', async () => {
+    const a = await SyncCaller.enrol(h);
+    ok(await a.importMfcExport({ csvText: csv([[956, 1]]), exportDate: DATE }));
+    const basis = ok(await a.delta({ cursor: '', limit: 1_000 })).nextCursor;
+    const occ = randomUUID();
+    const event = (field: string, value: object, counter: number) => ({
+      facetKey: `occ/${occ}/${field}`,
+      version: canonicalVersion({ instant: new Date(), counter, deviceId: a.deviceId }),
+      op: SyncOp.UPSERT,
+      payload: JSON.stringify({ ...value, ...DISPLAY }),
+      basis,
+    });
+    const pushed = ok(await a.push({ clientId: randomUUID(), events: [event('head', { head_id: ph('mfc', '957') }, 0), event('status', { status: 'owned' }, 1)] }));
+    expect(pushed.results.map((r) => r.outcome)).toEqual([PushOutcome.APPLIED, PushOutcome.APPLIED]);
+    expect(ok(await a.importMfcExport({ csvText: csv([[956, 1], [957, 1]]), exportDate: DATE }))).toMatchObject({ occurrencesAdded: 0 });
+    expect(await held(a.userId)).toMatchObject({ copies: 2 });
+  });
+
   it('no statement names or carries more than its batch', async () => {
     const a = await SyncCaller.enrol(watched);
     const file = ['ID,Status,Count,Score', ...Array.from({ length: 5_500 }, (_, i) => `${600_000 + i},Owned,1,5/10`)].join('\n');
@@ -271,6 +326,12 @@ describe('what an import reads', () => {
     for (const table of ['import_row_base', 'import_copy_base', 'import_field_base', 'import_export_row']) expect(most(`INSERT INTO ${table}`)).toBe(5_000);
     // A frame weighs three rows, and one more for its copy the second time.
     expect(most('INSERT INTO import_frame')).toBe(1_667);
+    // applyEvents by itself, given more than an import gives it at once.
+    statements.length = 0;
+    const version = canonicalVersion({ instant: new Date(), counter: 0, deviceId: a.deviceId });
+    const notes = Array.from({ length: 10_001 }, (_, i) => ({ facetKey: `uf/${headFor(String(700_000 + i))}/note`, version, op: 'delete' as const, payload: '' }));
+    expect(await applyEvents(watching(db.app), a.userId, notes, new FeedTransaction())).toBe(10_001);
+    expect(most('SELECT facet_key, version FROM facet_state')).toBe(10_000);
   }, 120_000);
 
   it('a copy the member moved to a figure outside both lists: its row comes back as a copy of its own', async () => {

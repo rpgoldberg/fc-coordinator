@@ -295,7 +295,6 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       // A placeholder whose id the spine now knows is one figure with its real head (./alias.ts).
       const held = await headsWithValues(tx, userId, [...named.heads].filter((hd) => unph(hd) !== null));
       for (const l of links.values()) for (const hd of l.heads) held.add(hd);
-      for (const hd of items.keys()) held.add(hd);
       for (const k of kept.values()) held.add(k.head);
       const alias = await inSlices(aliasOfSteps(decided.rows, rowBases, heads, held));
       const members = membersOf(alias);
