@@ -2,6 +2,9 @@
 // again (MG-1, WK-14a and WK-14b). Online only: the client has pushed its outbox first
 // (import.proto ONLINE ONLY).
 //
+// Imports take turns: a process works on one at a time, and the others wait in the order they came,
+// without a connection. A full line, or a turn that does not come in time, is UNAVAILABLE.
+//
 //   1. Read the export by header (./rows.ts): a missing ID or Status column, a cell that is not
 //      what its column holds, csv_text over 2 MiB or a bad export_date is INVALID_ARGUMENT.
 //   2. Resolve each MFC id to its spine head, 200 refs a call (./resolve.ts). Spine unreachable:
@@ -93,6 +96,10 @@ export interface ImportLimits {
  * does not by itself lock a member out.
  */
 export const IMPORT_LIMITS: ImportLimits = Object.freeze({ copies: 20_000, heldFacets: 80_000 });
+/** Imports that may work or wait in this process: one works, the others hold their file's text and nothing else. */
+export const IMPORTS_IN_LINE = 9;
+/** An import waits this long for its turn: with its own work after it, still inside the app's 120 s. */
+export const IMPORT_TURN_TIMEOUT_MS = 60_000;
 const SITE = 'mfc';
 /** Passes (lookup, pre-write, transaction) an import makes while its known ids keep missing under the lock; then UNAVAILABLE. */
 export const KNOWN_PASSES = 3;
@@ -114,6 +121,7 @@ export interface ImportRoutesDeps {
   /** The clock export_date is checked against and the spine's now_iso. */
   now?: () => Date;
   lockTimeoutMs?: number;
+  turnTimeoutMs?: number;
   /** NEW MFC ids a member's imports may queue a UTC day (DEMAND_DAILY_QUOTA, ./demand.ts); unset = the default. */
   demandQuota?: number;
   /** Unset = IMPORT_LIMITS. */
@@ -168,8 +176,30 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
   const limits = deps.limits ?? IMPORT_LIMITS;
   // One key object for every occurrence id (./occ.ts).
   const occKey = deps.occIdKey === null ? null : createSecretKey(deps.occIdKey);
-  /** The members with an import running here. */
+  /** The members with an import working or waiting here. */
   const running = new KeyedSerialiser(1);
+  const turnTimeoutMs = deps.turnTimeoutMs ?? IMPORT_TURN_TIMEOUT_MS;
+  /** Every member's imports, under one key: what an import reads and plans is in memory for one of them at a time. */
+  const line = new KeyedSerialiser(IMPORTS_IN_LINE);
+
+  /** Run `work` when its turn comes, before which it holds no connection. */
+  const inTurn = async <T>(work: () => Promise<T>, caller: AbortSignal): Promise<T> => {
+    let began = false;
+    try {
+      return await line.run(
+        SITE,
+        () => {
+          began = true;
+          return work();
+        },
+        AbortSignal.any([caller, AbortSignal.timeout(turnTimeoutMs)]),
+      );
+    } catch (err) {
+      if (began) throw err;
+      if (caller.aborted) throw new ConnectError('the caller went away', Code.Canceled);
+      throw new ConnectError('The server is busy with other imports. Nothing was changed. Try again in a minute.', Code.Unavailable);
+    }
+  };
 
   const importMfcExport = async (req: ImportMfcExportRequest, ctx: HandlerContext): Promise<ImportMfcExportResponse> => {
     const userId = ctx.values.get(kCallerSubject);
@@ -182,7 +212,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
     if (Buffer.byteLength(req.csvText, 'utf8') > MAX_CSV_BYTES) throw invalid('csv_text is over 2 MiB');
     checkExportDate(req.exportDate, now());
     try {
-      return await running.run(userId, () => importRows(req, userId, key));
+      return await running.run(userId, () => inTurn(() => importRows(req, userId, key), ctx.signal));
     } catch (err) {
       if (err instanceof QueueFull) throw new ConnectError('an import of yours is still running: retry once it is done', Code.Unavailable);
       throw err;
