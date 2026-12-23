@@ -18,7 +18,8 @@ import { each, type Steps } from '../../src/platform/slices.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
 import { FeedTransaction, applyEvents, type SyncPool } from '../../src/sync/store.js';
 import { startFakeSpineRead, type FakeSpineRead } from '../helpers/fakeSpineRead.js';
-import { DISPLAY, ok, startSyncApp, SyncCaller, type SyncApp } from '../helpers/syncClient.js';
+import { TEST_ORIGIN, makeProof } from '../helpers/auth.js';
+import { DISPLAY, IMPORT_PATH, ok, startSyncApp, SyncCaller, type SyncApp } from '../helpers/syncClient.js';
 import { startSyncDatabase, type SyncDatabase } from '../helpers/syncDatabase.js';
 import { headFor } from './fixture.js';
 
@@ -60,6 +61,8 @@ let single: SyncApp;
 let watched: SyncApp;
 /** Each statement of an import there: its text, the longest list it was given and the rows it answered. */
 const statements: { text: string; longest: number; rows: number }[] = [];
+/** While set, the connection of an import there is cut before it saves the row bases of its `cut`th portion. */
+let cut: number | undefined;
 /** While set, every spine answer waits for it. */
 let hold: Promise<void> | undefined;
 let asked = 0;
@@ -70,6 +73,7 @@ const unknown = new Set<string>();
 function watching(pool: SyncPool): SyncPool {
   const noted = (on: { query: SyncPool['query'] }): SyncPool['query'] =>
     (async (text: string, values: unknown[] = []) => {
+      if (cut !== undefined && text.startsWith('INSERT INTO import_row_base') && (cut -= 1) === 0) await on.query('SELECT pg_terminate_backend(pg_backend_pid())');
       const res = await on.query(text, values);
       statements.push({ text, longest: Math.max(0, ...values.map((v) => (Array.isArray(v) ? v.length : 0))), rows: res.rows.length });
       return res;
@@ -105,8 +109,8 @@ beforeAll(async () => {
   });
   const deps = { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY };
   h = await startSyncApp(db.app, undefined, undefined, undefined, { import: deps });
-  small = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, db: watching(db.app), lockTimeoutMs: 500, limits: { copies: 6, copiesOnRecord: 12, portion: 3, tied: 100 } } });
-  single = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, limits: { ...IMPORT_LIMITS, portion: 1, tied: 30 } } });
+  small = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, db: watching(db.app), lockTimeoutMs: 500, limits: { copies: 6, copiesOnRecord: 12, figures: 12, items: 2, portion: 3, tied: 100 } } });
+  single = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, db: watching(db.app), limits: { ...IMPORT_LIMITS, portion: 1, tied: 30 } } });
   watched = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, db: watching(db.app), limits: { ...IMPORT_LIMITS, portion: 100_000, tied: 100_000 } } });
 }, 240_000);
 
@@ -170,7 +174,61 @@ describe('the limit on the copies of one import', () => {
   });
 
   it('the limits in use', () => {
-    expect(IMPORT_LIMITS).toEqual({ copies: 20_000, copiesOnRecord: 40_000, portion: 8_000, tied: 30_000 });
+    expect(IMPORT_LIMITS).toEqual({ copies: 20_000, copiesOnRecord: 40_000, figures: 40_000, items: 20_000, portion: 8_000, tied: 30_000 });
+  });
+
+  it('the figures of a file and of the last import together: rows that stand because their Count cannot be read count too', async () => {
+    const a = await SyncCaller.enrol(small);
+    const unread = (n: number): string[] => Array.from({ length: n }, (_, i) => `${i + 1},Owned,x`);
+    const file = (...rows: string[]): string => ['ID,Status,Count', ...rows].join('\n');
+    ok(await a.importMfcExport({ csvText: list(1, 6), exportDate: DATE }));
+    ok(await a.importMfcExport({ csvText: file(...unread(6), ...Array.from({ length: 6 }, (_, i) => `${i + 7},Owned,0`)), exportDate: DATE }));
+    // Twelve rows are left, the limit: a thirteenth figure is one too many, whether or not the twelve stand.
+    const before = await held(a.userId);
+    for (const csvText of [file(...unread(12), '13,Owned,0'), file('13,Owned,0')]) {
+      const res = await a.importMfcExport({ csvText, exportDate: DATE });
+      expect(res).toMatchObject({ ok: false, code: 'failed_precondition' });
+      expect(res.ok ? '' : res.message).toBe(
+        'This file and your last import name more than 12 figures together. That is the most one import can work on. Nothing was changed. Import a shorter list.',
+      );
+      expect(await held(a.userId)).toEqual(before);
+    }
+    ok(await a.importMfcExport({ csvText: list(1, 6), exportDate: DATE }));
+    ok(await a.importMfcExport({ csvText: list(13, 6), exportDate: DATE }));
+  });
+
+  it('a member past the limit on figures already can still import what adds none', async () => {
+    const a = await SyncCaller.enrol(small);
+    ok(await a.via(h).importMfcExport({ csvText: list(1, 14, 0), exportDate: DATE }));
+    expect(await a.importMfcExport({ csvText: list(15, 1), exportDate: DATE })).toMatchObject({ ok: false, code: 'failed_precondition' });
+    expect(ok(await a.importMfcExport({ csvText: list(1, 2, 0), exportDate: DATE }))).toMatchObject({ unchanged: 2 });
+    ok(await a.importMfcExport({ csvText: list(15, 1), exportDate: DATE }));
+  });
+
+  it('the figures that wait for an answer have a limit of their own, which copies do not use up; past it already, a file that adds none is imported', async () => {
+    const scored = async (a: SyncCaller, ids: number[]): Promise<void> => {
+      const basis = ok(await a.delta({ cursor: '', limit: 1_000 })).nextCursor;
+      const events = ids.map((id, counter) => ({
+        facetKey: `uf/${headFor(String(id))}/score`,
+        version: canonicalVersion({ instant: new Date(), counter, deviceId: a.deviceId }),
+        op: SyncOp.UPSERT,
+        payload: JSON.stringify({ score: 3, ...DISPLAY }),
+        basis,
+      }));
+      ok(await a.push({ clientId: randomUUID(), events }));
+    };
+    const file = (n: number): string => ['ID,Status,Count,Score', ...Array.from({ length: n }, (_, i) => `${i + 1},Owned,2,5/10`)].join('\n');
+    const a = await SyncCaller.enrol(small);
+    await scored(a, [1, 2, 3]);
+    const res = await a.importMfcExport({ csvText: file(3), exportDate: DATE });
+    expect(res).toMatchObject({ ok: false, code: 'failed_precondition' });
+    expect(res.ok ? '' : res.message).toBe(
+      'With this file more than 2 figures would wait for your answer, which is the most there can be. Nothing was changed. Answer those that wait, or import a shorter list.',
+    );
+    expect(await held(a.userId)).toMatchObject({ imports: 0, copies: 0 });
+    expect(ok(await a.importMfcExport({ csvText: file(2), exportDate: DATE }))).toMatchObject({ conflictsPending: 2 });
+    ok(await a.via(h).importMfcExport({ csvText: file(3), exportDate: DATE }));
+    expect(ok(await a.importMfcExport({ csvText: list(9, 6), exportDate: DATE }))).toMatchObject({ added: 6, conflictsPending: 3 });
   });
 
   it('a full list that shrinks to one row and comes back has every copy again, however often', async () => {
@@ -436,6 +494,29 @@ describe('figures decided a portion at a time', () => {
     expect(whole.said.map((s) => (s as { conflictsPending: number }).conflictsPending)).toEqual(expect.arrayContaining([0, 3]));
   }, 120_000);
 
+  it('a connection cut in a later portion leaves every table as it was, and the file is imported the next time', async () => {
+    const a = await SyncCaller.enrol(single);
+    ok(await a.importMfcExport({ csvText: list(841, 4, 2), exportDate: DATE }));
+    const { rows: names } = await db.admin.query<{ name: string }>("SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY 1");
+    const tables = async (): Promise<string[]> => {
+      const out: string[] = [];
+      for (const { name } of names) {
+        const { rows } = await db.admin.query<{ d: string | null }>(`SELECT md5(string_agg(t::text, '|' ORDER BY t::text)) AS d FROM ${name} t`);
+        out.push(`${name} ${rows[0]!.d}`);
+      }
+      return out;
+    };
+    const before = await tables();
+    statements.length = 0;
+    cut = 3;
+    const res = await a.importMfcExport({ csvText: list(843, 5), exportDate: DATE });
+    cut = undefined;
+    expect(res).toMatchObject({ ok: false, code: 'unavailable', message: 'The server lost its database for a moment. Check your collection, then import the file again.' });
+    expect(statements.filter((s) => s.text.startsWith('INSERT INTO import_row_base'))).toHaveLength(2);
+    expect(await tables()).toEqual(before);
+    expect(ok(await a.importMfcExport({ csvText: list(843, 5), exportDate: DATE }))).toMatchObject({ importNumber: 2 });
+  }, 60_000);
+
   it('more tied together than a portion may hold is refused with nothing written, and a shorter list is imported', async () => {
     const a = await SyncCaller.enrol(single);
     // Three figures of five copies each weigh 33 the second time: a figure, what its row states, what is on record.
@@ -586,7 +667,7 @@ describe('one import a member at a time', () => {
   });
 
   describe('while a row that members share is held', () => {
-    /** Import two ids the spine does not know while their row in mfc_demand is held; `free` lets it go after `tries` waits ran out. */
+    /** Import two ids the spine does not know while their row in mfc_demand is held: until the second try, or through both. */
     const importing = async (ids: [number, number], tries: number) => {
       for (const id of ids) unknown.add(String(id));
       ok(await (await SyncCaller.enrol(small)).importMfcExport({ csvText: csv(ids.map((id) => [id, 1] as const)), exportDate: DATE }));
@@ -596,12 +677,12 @@ describe('one import a member at a time', () => {
       try {
         await holder.query('BEGIN');
         await holder.query('SELECT 1 FROM mfc_demand WHERE mfc_id = $1 FOR UPDATE', [String(ids[0])]);
-        const before = asked;
+        statements.length = 0;
+        const locks = (): number => statements.filter((s) => s.text.startsWith('SELECT pg_advisory_xact_lock')).length;
         const res = a.importMfcExport({ csvText: csv(ids.map((id) => [id, 1] as const)), exportDate: DATE });
-        // Each try asks the spine anew.
-        await vi.waitFor(() => expect(asked).toBeGreaterThanOrEqual(before + tries), WAIT);
+        await vi.waitFor(() => expect(locks()).toBe(tries), WAIT);
         if (tries > 1) await holder.query('ROLLBACK');
-        return { a, res: await res, asked: asked - before };
+        return { a, res: await res, tries: locks() };
       } finally {
         await holder.query('ROLLBACK');
         holder.release();
@@ -609,19 +690,65 @@ describe('one import a member at a time', () => {
     };
 
     it('the import tries once more by itself, and is imported', async () => {
-      const { a, res, asked: tries } = await importing([910_001, 910_002], 2);
+      const { a, res, tries } = await importing([910_001, 910_002], 2);
       expect(ok(res)).toMatchObject({ added: 2 });
       expect(tries).toBe(2);
       expect(await held(a.userId)).toMatchObject({ imports: 1, copies: 2 });
     }, 60_000);
 
     it('still held the second time, it says that the server is busy, with nothing written', async () => {
-      const { a, res, asked: tries } = await importing([910_003, 910_004], 1);
+      const { a, res, tries } = await importing([910_003, 910_004], 1);
       expect(res).toMatchObject({ ok: false, code: 'unavailable', message: 'The server is busy with other imports. Nothing was changed. Try again in a minute.' });
       expect(tries).toBe(2);
       expect(await held(a.userId)).toMatchObject({ imports: 0, copies: 0 });
     }, 60_000);
   });
+
+  it('an app that gives up on an import that works: it is finished all the same, a second press meanwhile starts none, and the same file later changes nothing', async () => {
+    const own = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY } });
+    const holder = await db.admin.connect();
+    try {
+      const a = await SyncCaller.enrol(own);
+      const file = { csvText: list(1, 3), exportDate: DATE };
+      const origin = await own.app.listen({ port: 0, host: '127.0.0.1' });
+      await holder.query('BEGIN');
+      await holder.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [0x73796e63, a.userId]);
+      const gone = new AbortController();
+      const pressed = fetch(`${origin}${IMPORT_PATH}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'connect-protocol-version': '1',
+          authorization: `DPoP ${a.token}`,
+          dpop: await makeProof(a.key, { htm: 'POST', htu: `${TEST_ORIGIN}${IMPORT_PATH}`, accessToken: a.token, nonce: a.nonce! }),
+        },
+        body: JSON.stringify(file),
+        signal: gone.signal,
+      }).catch((err: unknown) => err);
+      const waits = async (n: number) =>
+        vi.waitFor(async () => {
+          const { rows } = await db.admin.query("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = (hashtext($1)::bigint & 4294967295)::oid", [a.userId]);
+          expect(rows).toHaveLength(n);
+        }, WAIT);
+      await waits(1);
+      gone.abort();
+      expect(await pressed).toMatchObject({ name: 'AbortError' });
+      expect(await a.importMfcExport(file)).toMatchObject({ ok: false, code: 'unavailable', message: 'an import of yours is still running: retry once it is done' });
+      await waits(1);
+      await holder.query('ROLLBACK');
+      await vi.waitFor(async () => expect(await held(a.userId)).toMatchObject({ imports: 1, copies: 3 }), WAIT);
+      // What the app shows at its next load: the member's feed has the import's marker and its copies.
+      const feed = ok(await a.delta({ cursor: '', limit: 1_000 })).events.map((e) => e.facetKey);
+      expect(feed.filter((k) => k.endsWith('/head'))).toHaveLength(3);
+      expect(feed.at(-1)).toBe('imp/mfc/import');
+      expect(ok(await a.importMfcExport(file))).toMatchObject({ added: 0, unchanged: 3 });
+      expect(await held(a.userId)).toMatchObject({ imports: 2, copies: 3 });
+    } finally {
+      await holder.query('ROLLBACK');
+      holder.release();
+      await own.close();
+    }
+  }, 60_000);
 
   it('an import that fails lets the next one in', async () => {
     const a = await SyncCaller.enrol(h);

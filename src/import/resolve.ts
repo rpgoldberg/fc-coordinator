@@ -35,13 +35,14 @@ function readPage(json: string): { productId: string; ids: string[] }[] {
 
 /**
  * The head of each id the spine knows. An id it does not know is absent (no_product). Spine
- * unconfigured or failing: UNAVAILABLE, before anything is written.
+ * unconfigured or failing: UNAVAILABLE, before anything is written. Asks no more once `caller` is gone.
  */
-export async function resolveMfcIds(spine: SpineCatalog | null, ids: readonly string[], nowIso: string): Promise<Map<string, string>> {
+export async function resolveMfcIds(spine: SpineCatalog | null, ids: readonly string[], nowIso: string, caller?: AbortSignal): Promise<Map<string, string>> {
   const heads = new Map<string, string>();
   if (ids.length === 0) return heads;
   if (spine === null) throw new ConnectError('spine read is not configured', Code.Unavailable);
   for (let at = 0; at < ids.length; at += SPINE_BATCH) {
+    if (caller?.aborted) throw new ConnectError('the caller went away', Code.Canceled);
     const batch = ids.slice(at, at + SPINE_BATCH);
     const asked = new Set(batch);
     const refs = batch.map((nativeId) => ({ sourceItem: { site: 'mfc', nativeId } }));
