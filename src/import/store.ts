@@ -2,8 +2,9 @@
 // Push's transaction under lockUser.
 import { batches, each, inSlices } from '../platform/slices.js';
 import type { Facet, SqlClient } from '../sync/store.js';
-import { PH_HIGH, PH_LOW, labelKey } from './placeholder.js';
+import { PH_HIGH, PH_LOW } from './placeholder.js';
 import type { Comps, CopyBase, FigureItem, ImportState, KeptCopy, Row } from './plan.js';
+import type { CopyLinks } from './portion.js';
 import type { FrameBefore } from './replay.js';
 import type { Field } from './rows.js';
 
@@ -69,13 +70,6 @@ const changeKey = (S: string): string => `imp/mfc/change/${S}`;
 /** An import replaces change entries and never reads one: whether each is there, and its version. */
 const CHANGES = "SELECT facet_key, version, op, '' AS payload FROM facet_state WHERE user_id = $1 AND facet_key = ANY($2::text[])";
 
-/** The figures an import decides on: their heads, and the MFC ids of their rows. */
-export interface Figures {
-  heads: ReadonlySet<string>;
-  ids: ReadonlySet<string>;
-  /** Heads it may give a label: whether each has one is read too. */
-  unnamed: readonly string[];
-}
 
 /** The rows of the member's last import, by MFC id: the figures it may have to take back. */
 export async function readRowBases(tx: SqlClient, userId: string): Promise<Map<string, Row>> {
@@ -88,41 +82,90 @@ export async function readRowBases(tx: SqlClient, userId: string): Promise<Map<s
 /** Heads, ids, copies or facet keys one statement names: its parameters are written out, and its rows parsed, in one go. */
 const READ_BATCH = 10_000;
 
-/**
- * The state an import decides on: all of `figures`, as readFigureState reads one, and every pending
- * item. What the member holds beside them is not read, so an import costs its own file and the last
- * one, however much was imported before. Undefined when those figures have more than `most` copies
- * on record, removed ones included.
- */
-export async function readFiguresState(tx: SqlClient, userId: string, rowBases: Map<string, Row>, figures: Figures, most: number): Promise<{ state: ImportState; copies: number } | undefined> {
-  const occs = new Set<string>();
-  /** `sql` for each batch of `values`, each row given to `add`; a value may stand for several facet keys. */
-  const batched = async <R extends object>(sql: string, values: Iterable<string>, add: (row: R) => void, keysOf = (value: string): string[] => [value]): Promise<void> => {
-    const keys = keysOf('').length;
-    for (const some of batches(values, READ_BATCH, () => keys)) {
-      const { rows } = await tx.query<R>(sql, [userId, some.flatMap((value) => keysOf(value))]);
-      await inSlices(each(rows, add));
-      if (occs.size > most) return;
-    }
-  };
-  const addOcc = (r: { occ: string }): void => void occs.add(r.occ);
-  await batched(`SELECT split_part(facet_key, '/', 2) AS occ FROM facet_state WHERE user_id = $1 AND occ_head = ANY($2::text[])`, figures.heads, addOcc);
-  await batched(`SELECT split_part(facet_key, '/', 2) AS occ FROM facet_state WHERE user_id = $1 AND occ_origin = ANY($2::text[])`, figures.ids, addOcc);
-  await batched('SELECT occ_id::text AS occ FROM import_copy_base WHERE user_id = $1 AND head_id = ANY($2::uuid[])', figures.heads, addOcc);
-  if (occs.size > most) return undefined;
+/** `sql` for each batch of `values`, each row given to `add`; a value may stand for several facet keys. */
+async function batched<R extends object>(tx: SqlClient, userId: string, sql: string, values: Iterable<string>, add: (row: R) => void, keysOf = (value: string): string[] => [value]): Promise<void> {
+  const keys = keysOf('').length;
+  for (const some of batches(values, READ_BATCH, () => keys)) {
+    const { rows } = await tx.query<R>(sql, [userId, some.flatMap((value) => keysOf(value))]);
+    await inSlices(each(rows, add));
+  }
+}
 
+/**
+ * Every copy on record whose head or base is one of `heads` or whose origin is a row of `ids` (as
+ * figureOccs finds those of one figure), and which of them it names. Undefined past `most` copies.
+ */
+export async function readCopyLinks(tx: SqlClient, userId: string, heads: ReadonlySet<string>, ids: ReadonlySet<string>, most: number): Promise<Map<string, CopyLinks> | undefined> {
+  const out = new Map<string, CopyLinks>();
+  const of = (occ: string): CopyLinks => {
+    let links = out.get(occ);
+    if (links === undefined) out.set(occ, (links = { heads: [] }));
+    return links;
+  };
+  type Via = { occ: string; via: string };
+  for (const [sql, values, add] of [
+    [`SELECT split_part(facet_key, '/', 2) AS occ, occ_head AS via FROM facet_state WHERE user_id = $1 AND occ_head = ANY($2::text[])`, heads, (r: Via) => of(r.occ).heads.push(r.via)],
+    [`SELECT split_part(facet_key, '/', 2) AS occ, occ_origin AS via FROM facet_state WHERE user_id = $1 AND occ_origin = ANY($2::text[])`, ids, (r: Via) => (of(r.occ).origin = r.via)],
+    ['SELECT occ_id::text AS occ, head_id::text AS via FROM import_copy_base WHERE user_id = $1 AND head_id = ANY($2::uuid[])', heads, (r: Via) => of(r.occ).heads.push(r.via)],
+  ] as const) {
+    // Batch by batch, none answering more than decides it: one row id may stand for a hundred copies.
+    for (const some of batches(values, READ_BATCH)) {
+      await batched<Via>(tx, userId, `${sql} LIMIT ${most + 1}`, some, add);
+      if (out.size > most) return undefined;
+    }
+  }
+  return out;
+}
+
+/** Those of `heads` the member holds a value, an item, a change entry or a field base under. */
+export async function headsWithValues(tx: SqlClient, userId: string, heads: Iterable<string>): Promise<Set<string>> {
+  const out = new Set<string>();
+  // One probe a head for its values, whatever fields they are: '0' is the character after '/'.
+  await batched<{ head: string }>(
+    tx,
+    userId,
+    `SELECT h.head FROM unnest($2::text[]) AS h(head)
+       CROSS JOIN LATERAL (SELECT 1 FROM facet_state f WHERE f.user_id = $1 AND f.facet_key >= 'uf/' || h.head || '/' AND f.facet_key < 'uf/' || h.head || '0' LIMIT 1) AS one`,
+    heads,
+    (r) => void out.add(r.head),
+  );
+  await batched<{ facet_key: string }>(
+    tx,
+    userId,
+    'SELECT facet_key FROM facet_state WHERE user_id = $1 AND facet_key = ANY($2::text[])',
+    heads,
+    (r) => void out.add(r.facet_key.slice(r.facet_key.lastIndexOf('/') + 1)),
+    (hd) => [`imp/mfc/figure/${hd}`, changeKey(hd)],
+  );
+  await batched<{ head: string }>(tx, userId, 'SELECT DISTINCT head_id::text AS head FROM import_field_base WHERE user_id = $1 AND head_id = ANY($2::uuid[])', heads, (r) => void out.add(r.head));
+  return out;
+}
+
+/** What an import holds whole: its pending figure items, and the copies the member chose to keep. */
+export async function readItemsAndKept(tx: SqlClient, userId: string): Promise<Pick<ImportState, 'items' | 'kept'>> {
   const st = new Assembly();
   for (const r of (await tx.query<ItemRow>(ITEMS, [userId])).rows) st.addItem(r);
-  await batched<CopyBaseRow>(`${COPY_BASES} AND occ_id = ANY($2::uuid[])`, occs, (r) => st.addCopyBase(r));
-  await batched<FieldBaseRow>(`${FIELD_BASES} AND head_id = ANY($2::uuid[])`, figures.heads, (r) => st.addFieldBase(r));
-  // Few, one for each copy the member chose to keep: read whole, which beats a probe for each head.
-  for (const r of (await tx.query<KeptRow>(KEPT, [userId])).rows) if (figures.heads.has(r.head_id)) st.addKept(r);
+  for (const r of (await tx.query<KeptRow>(KEPT, [userId])).rows) st.addKept(r);
+  return { items: st.items, kept: st.kept };
+}
+
+/** What a portion's decision reads of the figures `heads` and the copies `occs`: their facets, copy bases and field bases. */
+export async function readPortion(tx: SqlClient, userId: string, heads: ReadonlySet<string>, occs: readonly string[]): Promise<Pick<ImportState, 'facets' | 'copyBases' | 'fieldBases'>> {
+  const st = new Assembly();
   const addFacet = (r: FacetRow): void => st.addFacet(r);
-  await batched(FACETS, occs, addFacet, occKeys);
-  await batched(FACETS, new Set([...figures.heads, ...st.items.keys()]), addFacet, figureKeys);
-  await batched(CHANGES, figures.heads, addFacet, (S) => [changeKey(S)]);
-  await batched(FACETS, figures.unnamed, addFacet, (S) => [labelKey(S)]);
-  return { state: { ...st, rowBases }, copies: occs.size };
+  await batched<CopyBaseRow>(tx, userId, `${COPY_BASES} AND occ_id = ANY($2::uuid[])`, occs, (r) => st.addCopyBase(r));
+  await batched<FieldBaseRow>(tx, userId, `${FIELD_BASES} AND head_id = ANY($2::uuid[])`, heads, (r) => st.addFieldBase(r));
+  await batched(tx, userId, FACETS, occs, addFacet, occKeys);
+  await batched(tx, userId, FACETS, heads, addFacet, figureKeys);
+  await batched(tx, userId, CHANGES, heads, addFacet, (S) => [changeKey(S)]);
+  return { facets: st.facets, copyBases: st.copyBases, fieldBases: st.fieldBases };
+}
+
+/** The current facets under `keys`, by key. */
+export async function readFacets(tx: SqlClient, userId: string, keys: readonly string[]): Promise<Map<string, Facet>> {
+  const st = new Assembly();
+  await batched<FacetRow>(tx, userId, FACETS, keys, (r) => st.addFacet(r));
+  return st.facets;
 }
 
 /**
@@ -198,12 +241,25 @@ export interface RunRecord {
   exportDate: string;
   version: string;
   markerSeq: bigint;
-  figures: readonly string[];
-  /** The framed figures it wrote to or moved a base of. */
-  settled: readonly string[];
-  /** A framed figure as it stood just before the import: asked once for each, batch by batch. */
-  before: (S: string) => FrameBefore;
+  /** In order; taken out as they are written. */
+  frames: Frame[];
 }
+
+/**
+ * A framed figure, kept as the JSON it is stored as. A frame refers to its import's row, that row to
+ * the marker event, the last one, and none is ever updated: so frames wait for the end of the import.
+ */
+export interface Frame {
+  head: string;
+  /** Whether the import wrote to it or moved a base of it. */
+  settled: boolean;
+  /** The figure as it stood just before the import: FrameBefore. */
+  before: string;
+  /** For SAVE_BATCH: three rows, and one more for each copy it lists. */
+  weight: number;
+}
+
+export const frameRow = (head: string, settled: boolean, before: FrameBefore): Frame => ({ head, settled, before: JSON.stringify(before), weight: 3 + before.occs.length });
 
 /**
  * The most rows one statement carries: its parameters are written out in one go, which holds up every
@@ -220,16 +276,15 @@ export async function recordRun(tx: SqlClient, userId: string, run: RunRecord): 
     run.version,
     run.markerSeq.toString(),
   ]);
-  const settled = new Set(run.settled);
-  const framed = function* (): Generator<{ S: string; before: FrameBefore }> {
-    for (const S of run.figures) yield { S, before: run.before(S) };
+  const taken = function* (): Generator<Frame> {
+    run.frames.reverse();
+    for (let f = run.frames.pop(); f !== undefined; f = run.frames.pop()) yield f;
   };
-  for (const frames of batches(framed(), SAVE_BATCH, (f) => 3 + f.before.occs.length)) {
-    const figures = frames.map((f) => f.S);
+  for (const frames of batches(taken(), SAVE_BATCH, (f) => f.weight)) {
     await tx.query(
       `INSERT INTO import_frame (user_id, import_number, head_id, settled, before)
        SELECT $1, $2, f.h, f.h = ANY($4::uuid[]), f.before FROM unnest($3::uuid[], $5::jsonb[]) AS f(h, before)`,
-      [userId, run.importNumber, figures, figures.filter((S) => settled.has(S)), frames.map((f) => JSON.stringify(f.before))],
+      [userId, run.importNumber, frames.map((f) => f.head), frames.filter((f) => f.settled).map((f) => f.head), frames.map((f) => f.before)],
     );
   }
 }

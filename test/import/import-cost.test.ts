@@ -6,9 +6,10 @@ import { create } from '@bufbuild/protobuf';
 import { PushOutcome, SyncOp, canonicalVersion } from '@figurecollecting/fc-api-contract';
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { aliasOfSteps, heldSteps } from '../../src/import/alias.js';
+import { aliasOfSteps } from '../../src/import/alias.js';
 import { decideRowsSteps } from '../../src/import/placeholder.js';
 import { planSteps } from '../../src/import/plan.js';
+import { portionSteps } from '../../src/import/portion.js';
 import { frameSteps } from '../../src/import/replay.js';
 import { exportSteps } from '../../src/import/rows.js';
 import { IMPORT_LIMITS } from '../../src/import/service.js';
@@ -52,7 +53,9 @@ let spine: FakeSpineRead;
 let h: SyncApp;
 /** The app with small limits, so that both sides of each are cheap to reach. */
 let small: SyncApp;
-/** The app whose imports note every statement. */
+/** The app that decides every figure in a portion of its own, or as few as its copies allow. */
+let single: SyncApp;
+/** The app whose imports note every statement, and take all their figures as one portion. */
 let watched: SyncApp;
 /** Each statement of an import there: its text, the longest list it was given and the rows it answered. */
 const statements: { text: string; longest: number; rows: number }[] = [];
@@ -101,12 +104,14 @@ beforeAll(async () => {
   });
   const deps = { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY };
   h = await startSyncApp(db.app, undefined, undefined, undefined, { import: deps });
-  small = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, lockTimeoutMs: 500, limits: { copies: 6, copiesOnRecord: 12 } } });
-  watched = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, db: watching(db.app) } });
+  small = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, lockTimeoutMs: 500, limits: { copies: 6, copiesOnRecord: 12, portion: 3, tied: 100 } } });
+  single = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, limits: { ...IMPORT_LIMITS, portion: 1, tied: 30 } } });
+  watched = await startSyncApp(db.app, h.issuer, undefined, undefined, { import: { ...deps, db: watching(db.app), limits: { ...IMPORT_LIMITS, portion: 100_000, tied: 100_000 } } });
 }, 240_000);
 
 afterAll(async () => {
   await watched?.close();
+  await single?.close();
   await small?.close();
   await h?.close();
   await spine?.close();
@@ -164,7 +169,7 @@ describe('the limit on the copies of one import', () => {
   });
 
   it('the limits in use', () => {
-    expect(IMPORT_LIMITS).toEqual({ copies: 20_000, copiesOnRecord: 40_000 });
+    expect(IMPORT_LIMITS).toEqual({ copies: 20_000, copiesOnRecord: 40_000, portion: 8_000, tied: 30_000 });
   });
 
   it('a full list that shrinks to one row and comes back has every copy again, however often', async () => {
@@ -266,6 +271,113 @@ describe('what an import reads', () => {
   });
 });
 
+describe('figures decided a portion at a time', () => {
+  /** Everything the imports of a member leave but instants and sequence numbers; then none of it is there. */
+  const taken = async (userId: string) => {
+    const { rows } = await db.admin.query<{ t: string; v: string }>(
+      `SELECT 'facet' AS t, concat_ws(' ', facet_key, op, payload) AS v FROM facet_state WHERE user_id = $1
+       UNION ALL SELECT 'event', concat_ws(' ', facet_key, op, payload, count(*)) FROM feed_event WHERE user_id = $1 GROUP BY facet_key, op, payload
+       UNION ALL SELECT 'row base', concat_ws(' ', mfc_id, head_id, kind, count, fields, import_number) FROM import_row_base WHERE user_id = $1
+       UNION ALL SELECT 'copy base', concat_ws(' ', occ_id, head_id, kind, import_removed) FROM import_copy_base WHERE user_id = $1
+       UNION ALL SELECT 'field base', concat_ws(' ', head_id, field, value) FROM import_field_base WHERE user_id = $1
+       UNION ALL SELECT 'item', concat_ws(' ', head_id, rev, raised_import, side, comps) FROM import_figure_item WHERE user_id = $1
+       UNION ALL SELECT 'export row', concat_ws(' ', mfc_id, head_id, kind, count) FROM import_export_row WHERE user_id = $1
+       UNION ALL SELECT 'frame', concat_ws(' ', import_number, head_id, settled, before) FROM import_frame WHERE user_id = $1`,
+      [userId],
+    );
+    const { rows: tables } = await db.admin.query<{ name: string }>(
+      "SELECT table_name AS name FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'user_id' AND table_name <> 'device'",
+    );
+    const wipe = await db.admin.connect();
+    try {
+      await wipe.query('BEGIN');
+      await wipe.query('SET LOCAL session_replication_role = replica');
+      for (const { name } of tables) await wipe.query(`DELETE FROM ${name} WHERE user_id = $1`, [userId]);
+      await wipe.query('COMMIT');
+    } finally {
+      wipe.release();
+    }
+    return rows.map((r) => `${r.t} ${r.v}`).sort();
+  };
+
+  it('one figure at a time leaves what one portion for all leaves: copies moved between figures, values changed on both sides, rows dropped and back', async () => {
+    // One member after the other: a copy's id, and so which copy a removal takes, follows the member's.
+    const member = randomUUID();
+    const run = async (app: SyncApp) => {
+      const a = await SyncCaller.enrol(app, member);
+      const said: unknown[] = [];
+      const send = async (rows: string[]): Promise<void> => {
+        const { review, applied, ...res } = ok(await a.importMfcExport({ csvText: ['ID,Status,Count,Score,Note', ...rows].join('\n'), exportDate: DATE }));
+        const entries = (es: readonly { headId: string }[]) => es.map((e) => e.headId);
+        said.push({ ...res, review: review.map((g) => entries(g.items)), applied: entries(applied) });
+      };
+      const push = async (events: (readonly [string, object | null])[]): Promise<void> => {
+        const basis = ok(await a.delta({ cursor: '', limit: 1_000 })).nextCursor;
+        const res = ok(
+          await a.push({
+            clientId: randomUUID(),
+            events: events.map(([facetKey, value], counter) => ({
+              facetKey,
+              version: canonicalVersion({ instant: new Date(), counter, deviceId: a.deviceId }),
+              op: value === null ? SyncOp.DELETE : SyncOp.UPSERT,
+              payload: value === null ? '' : JSON.stringify({ ...value, ...DISPLAY }),
+              basis,
+            })),
+          }),
+        );
+        expect(res.results.map((r) => r.outcome)).toEqual(events.map(() => PushOutcome.APPLIED));
+      };
+      const occ = async (origin: string, ordinal: number) => (await copies(a.userId)).find((c) => c.origin === origin && c.ordinal === ordinal)!.occ;
+      const all = ['801,Owned,2,7/10,first', '802,Owned,1,,', '803,Ordered,3,5/10,', '804,Wished,0,,only a note', '805,Owned,1,,', '806,Wished,2,1/10,'];
+      await send(all);
+      // One copy goes from 801 to 803 and one from 802 to 801, one of 805 leaves both lists, 806 loses one.
+      await push([
+        [`occ/${await occ('801', 1)}/head`, { head_id: headFor('803') }],
+        [`occ/${await occ('802', 1)}/head`, { head_id: headFor('801') }],
+        [`occ/${await occ('805', 1)}/head`, { head_id: headFor('899') }],
+        [`occ/${await occ('806', 2)}/status`, null],
+        [`uf/${headFor('803')}/score`, { score: 9 }],
+      ]);
+      await send(['801,Owned,1,8/10,second', '802,Owned,2,,', '803,Owned,3,6/10,', '804,Wished,1,,', '805,Owned,2,,', '806,Wished,1,2/10,']);
+      await send(['803,Owned,3,6/10,', '804,Wished,1,,']);
+      await send([...all, '807,Owned,1,,new']);
+      await send([]);
+      await send(all);
+      return { said, left: await taken(a.userId) };
+    };
+    const [whole, one] = [await run(h), await run(single)];
+    expect(one.said).toEqual(whole.said);
+    expect(one.left).toEqual(whole.left);
+    // The lists above raise conflicts and settle them again.
+    expect(whole.said.map((s) => (s as { conflictsPending: number }).conflictsPending)).toEqual(expect.arrayContaining([0, 3]));
+  }, 120_000);
+
+  it('more tied together than a portion may hold is refused with nothing written, and a shorter list is imported', async () => {
+    const a = await SyncCaller.enrol(single);
+    // Three figures of five copies each weigh 33 the second time: a figure, what its row states, what is on record.
+    const rows = [831, 832, 833];
+    ok(await a.importMfcExport({ csvText: csv(rows.map((id) => [id, 5] as const)), exportDate: DATE }));
+    const basis = ok(await a.delta({ cursor: '', limit: 1_000 })).nextCursor;
+    const on = await copies(a.userId);
+    const to = (from: number, head: number, counter: number) => ({
+      facetKey: `occ/${on.find((c) => c.origin === String(from))!.occ}/head`,
+      version: canonicalVersion({ instant: new Date(), counter, deviceId: a.deviceId }),
+      op: SyncOp.UPSERT,
+      payload: JSON.stringify({ head_id: headFor(String(head)), ...DISPLAY }),
+      basis,
+    });
+    ok(await a.push({ clientId: randomUUID(), events: [to(831, 832, 0), to(832, 833, 1)] }));
+    const before = await held(a.userId);
+    const res = await a.importMfcExport({ csvText: csv(rows.map((id) => [id, 5] as const)), exportDate: DATE });
+    expect(res).toMatchObject({ ok: false, code: 'failed_precondition' });
+    expect(res.ok ? '' : res.message).toBe(
+      'More than 30 figures and copies in this file and in your last import are tied together by copies that were moved from one figure to another. That is the most one import can work on. Nothing was changed. Import a shorter list.',
+    );
+    expect(await held(a.userId)).toEqual(before);
+    ok(await a.importMfcExport({ csvText: csv([[831, 0]]), exportDate: DATE }));
+  });
+});
+
 describe('planning gives the event loop back', () => {
   it('each long loop of an import of 200 figures at Count 3 may pause at every item it goes through', async () => {
     const a = await SyncCaller.enrol(h);
@@ -286,7 +398,7 @@ describe('planning gives the event loop back', () => {
     expect(first(each)).toBeGreaterThanOrEqual(facets); // each write's version
     // Again, now that the member holds 600 copies: what reads the state has something to read.
     const again = await run();
-    expect(again(heldSteps)).toBeGreaterThanOrEqual(facets);
+    expect(again(portionSteps)).toBeGreaterThanOrEqual(2 * rows + 2 * copies);
     expect(again(planSteps)).toBeGreaterThanOrEqual(facets + 2 * copies + 2 * rows);
     expect(again(frameSteps)).toBeGreaterThanOrEqual(facets + 3 * copies);
   }, 120_000);

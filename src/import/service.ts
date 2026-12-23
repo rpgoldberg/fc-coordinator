@@ -46,7 +46,7 @@ import {
 import type { SpineCatalog } from '../connect/catalog.js';
 import { kCallerDevice, kCallerSubject } from '../connect/identity.js';
 import { connectionLost, errorCause } from '../platform/errorCause.js';
-import { each, inSlices } from '../platform/slices.js';
+import { batches, each, inSlices } from '../platform/slices.js';
 import {
   FeedTransaction,
   LOCK_NOT_AVAILABLE,
@@ -58,20 +58,37 @@ import {
   readFacet,
   serverNow,
   transaction,
+  type Facet,
   type SyncPool,
 } from '../sync/store.js';
 import { KeyedSerialiser, QueueFull } from '../sync/serialise.js';
-import { aliasOfSteps, aliasSteps, figuresSteps, heldSteps } from './alias.js';
+import { aliasOfSteps, aliasSteps, figuresSteps, membersOf } from './alias.js';
 import { DEFAULT_DEMAND_DAILY_QUOTA, recordDemand } from './demand.js';
 import { knownHeads, recordKnown } from './known.js';
 import { importOccId } from './occ.js';
-import { decideRowsSteps, isPlaceholderOf, labelSteps } from './placeholder.js';
-import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planSteps } from './plan.js';
-import { frameSteps, type FrameBefore } from './replay.js';
+import { decideRowsSteps, isPlaceholderOf, labelKey, labelSteps, unph } from './placeholder.js';
+import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, groupBy, planSteps, type Entry, type Plan } from './plan.js';
+import { portionSteps } from './portion.js';
+import { frameSteps } from './replay.js';
 import { resolveMfcIds } from './resolve.js';
-import type { Row } from './figure.js';
+import { byId, bytewise, type Row } from './figure.js';
 import { exportSteps, type ExportError, type ExportRow } from './rows.js';
-import { lastImportNumber, lastSettled, placeholderBases, readFiguresState, readRowBases, recordRun, saveBases, saveExportRows } from './store.js';
+import {
+  frameRow,
+  headsWithValues,
+  lastImportNumber,
+  lastSettled,
+  placeholderBases,
+  readCopyLinks,
+  readFacets,
+  readItemsAndKept,
+  readPortion,
+  readRowBases,
+  recordRun,
+  saveBases,
+  saveExportRows,
+  type Frame,
+} from './store.js';
 import { importVersion, writeVersion } from './version.js';
 import type { Write } from './writes.js';
 
@@ -84,14 +101,19 @@ export interface ImportLimits {
   copies: number;
   /** Copies on record of the figures it decides on (this file's and the last import's), removed ones and those it adds included. */
   copiesOnRecord: number;
+  /** What is read, decided and written together (./portion.ts), and so in memory at once: figures, the copies their rows state and their copies on record. */
+  portion: number;
+  /** The most of it that may be tied together, and so is one portion whatever `portion` says. */
+  tied: number;
 }
 /**
  * The most one import works on. A real list is about 1,000 rows of Count 1 to 3. `copies` is also the
  * member's placeholder cap (./placeholder.ts), whose rows past the budget are not planned and do not
  * count. `copiesOnRecord` is two such lists, one replacing the other. What a member holds beside those
- * figures is not read and has no limit here.
+ * figures is not read and has no limit here. Figures are tied by a copy that was moved from one to the
+ * other: `tied` is far above what a member moves by hand.
  */
-export const IMPORT_LIMITS: ImportLimits = Object.freeze({ copies: 20_000, copiesOnRecord: 40_000 });
+export const IMPORT_LIMITS: ImportLimits = Object.freeze({ copies: 20_000, copiesOnRecord: 40_000, portion: 8_000, tied: 30_000 });
 /** Imports that may work or wait in this process: one works, the others hold their file's text and nothing else. */
 export const IMPORTS_IN_LINE = 9;
 /** An import waits this long for its turn: with its own work after it, still inside the app's 120 s. */
@@ -155,6 +177,14 @@ const tooManyOnRecord = (most: number): ConnectError =>
     `The figures in this file and in your last import have more than ${amount(most)} copies on record, removed ones included. That is the most one import can work on. Nothing was changed. Import a shorter list.`,
     Code.FailedPrecondition,
   );
+
+const tooManyTied = (most: number): ConnectError =>
+  new ConnectError(
+    `More than ${amount(most)} figures and copies in this file and in your last import are tied together by copies that were moved from one figure to another. That is the most one import can work on. Nothing was changed. Import a shorter list.`,
+    Code.FailedPrecondition,
+  );
+
+const noStats = (): Plan['stats'] => ({ added: 0, moved: 0, unchanged: 0, removed: 0, keptNewer: 0, occurrencesAdded: 0, occurrencesStatusChanged: 0, occurrencesRemoved: 0, conflictsRaised: 0 });
 
 async function readRows(csvText: string): Promise<ExportRow[]> {
   try {
@@ -256,68 +286,135 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       const { unresolved } = decided;
       const stated = statedCopies(decided.rows);
       if (stated > limits.copies) throw invalid(`this export states ${amount(stated)} copies; one import takes at most ${amount(limits.copies)}`);
-      const figures = { ...(await inSlices(figuresSteps(decided.rows, rowBases, heads))), unnamed: decided.created.map((c) => c.head) };
-      const read = await readFiguresState(tx, userId, rowBases, figures, limits.copiesOnRecord);
-      if (read === undefined) throw tooManyOnRecord(limits.copiesOnRecord);
+      // The heads and row ids of the figures it decides on, the copies on record that name them, and
+      // what the member holds whole.
+      const named = await inSlices(figuresSteps(decided.rows, rowBases, heads));
+      const links = await readCopyLinks(tx, userId, named.heads, named.ids, limits.copiesOnRecord);
+      if (links === undefined) throw tooManyOnRecord(limits.copiesOnRecord);
+      const { items, kept } = await readItemsAndKept(tx, userId);
       // A placeholder whose id the spine now knows is one figure with its real head (./alias.ts).
-      const alias = await inSlices(aliasOfSteps(decided.rows, rowBases, heads, await inSlices(heldSteps(read.state))));
+      const held = await headsWithValues(tx, userId, [...named.heads].filter((hd) => unph(hd) !== null));
+      for (const l of links.values()) for (const hd of l.heads) held.add(hd);
+      for (const hd of items.keys()) held.add(hd);
+      for (const k of kept.values()) held.add(k.head);
+      const alias = await inSlices(aliasOfSteps(decided.rows, rowBases, heads, held));
+      const members = membersOf(alias);
+      const figureOf = (head: string): string => alias.get(head) ?? head;
       // Which head of each such figure an import settled last: its field base is MFC's last statement.
-      const state = { ...read.state, settled: await lastSettled(tx, userId, [...new Set([...alias.keys(), ...alias.values()])]) };
-      const plan = await inSlices(
-        planSteps({
-          state,
-          rows: decided.rows,
-          keepIds: decided.keepIds,
-          importNumber,
-          exportDate: req.exportDate,
-          occId: (mfcId, ordinal) => importOccId(key, userId, mfcId, ordinal),
-          alias,
-        }),
-      );
-      // The next import reads these figures again: past the limit now, it would be refused whatever it states.
-      if (read.copies + createdCopies(plan.writes) > limits.copiesOnRecord) throw tooManyOnRecord(limits.copiesOnRecord);
-      if (plan.beyond.length > 0) {
-        throw new ConnectError(
-          `this export has rows the spine now resolves to another figure (a merge or a move), touching ${plan.beyond.length} figure(s); importing those is not built yet`,
-          Code.FailedPrecondition,
-        );
+      const settled = await lastSettled(tx, userId, [...new Set([...alias.keys(), ...alias.values()])]);
+
+      const moved = new Set<string>();
+      for (const r of decided.rows) {
+        const base = rowBases.get(r.id);
+        if (base !== undefined && base.head !== r.head) moved.add(figureOf(r.head)).add(figureOf(base.head));
       }
-      const pref = await readFacet(tx, userId, importPrefKey(SITE));
-      const policy = pref?.op === 'upsert' ? (JSON.parse(pref.payload) as { import_policy: string }).import_policy : 'ASK';
-      if (policy !== 'ASK' && plan.conflicted.length > 0) {
+      if (moved.size > 0) {
         throw new ConnectError(
-          `import_policy ${policy} would settle ${plan.conflicted.length} conflict(s); settling by preference is not built yet: answer them, or set ASK`,
+          `this export has rows the spine now resolves to another figure (a merge or a move), touching ${moved.size} figure(s); importing those is not built yet`,
           Code.FailedPrecondition,
         );
       }
 
+      // Figure by figure: its rows, row bases, rows that stand on their base, pending items and kept copies.
+      const rowsOf = groupBy(decided.rows, (r) => figureOf(r.head));
+      const basesOf = groupBy(rowBases.values(), (r) => figureOf(r.head));
+      const keepIdsOf = groupBy(decided.keepIds.filter((id) => rowBases.has(id)), (id) => figureOf(rowBases.get(id)!.head));
+      const itemsOf = groupBy(items, ([hd]) => figureOf(hd));
+      const keptOf = groupBy(kept, ([, k]) => figureOf(k.head));
+      const figures = [...new Set([...rowsOf.keys(), ...basesOf.keys()])].sort(bytewise);
+      const decides = new Set(figures);
+      const rowFigures = new Map([...rowBases.values(), ...decided.rows].map((r) => [r.id, figureOf(r.head)]));
+      const portions = await inSlices(
+        portionSteps(
+          figures,
+          links,
+          (hd) => (decides.has(figureOf(hd)) ? figureOf(hd) : undefined),
+          // The row and its base name one figure: any other pair has been refused above.
+          (id) => rowFigures.get(id),
+          (S) => 1 + (rowsOf.get(S) ?? []).reduce((n, r) => n + r.count, 0),
+          limits.portion,
+        ),
+      );
+      if (portions.some((p) => p.weight > limits.tied)) throw tooManyTied(limits.tied);
+
       const version = importVersion((await serverNow(tx)).iso, importNumber);
       const feed = new FeedTransaction();
-      const labels = await inSlices(labelSteps(decided.created, state.facets, req.exportDate));
-      // A figure value is written above the newest of the figure's heads, so the import's value shows.
-      const seen = await inSlices(aliasSteps(state, alias));
-      // Set-based (IMPORT-FILL U3-2): the feed and state the per-event applyEvent loop wrote, in a
-      // few statements, so the lock a sibling device's Push waits on is held for about a second.
-      const facetsWritten = plan.writes.length + labels.length + 1;
-      for (const from of [plan.writes, labels]) {
-        // Taken out as they are written: nothing below reads them.
-        while (from.length > 0) {
-          const some = from.splice(0, EVENTS_AT_ONCE);
-          await applyEvents(tx, userId, await inSlices(each(some, (w) => ({ ...w, version: writeVersion(version, seen.facets.get(w.facetKey)?.version) }))), feed);
+      /** Write `writes`, a part at a time, each above what `held` has of its facet. */
+      const writeAll = async (writes: readonly Write[], stored: ReadonlyMap<string, Facet>): Promise<void> => {
+        for (const some of batches(writes, EVENTS_AT_ONCE)) {
+          await applyEvents(tx, userId, await inSlices(each(some, (w) => ({ ...w, version: writeVersion(version, stored.get(w.facetKey)?.version) }))), feed);
         }
-      }
-      // Each figure as the import found it: a late edit is replayed against it (./replay.ts). Each other
-      // head of an aliased figure the import decided gets a frame row naming the figure, so an edit made
-      // under it is late on that figure too.
-      const frameOf = await inSlices(frameSteps(state, plan.exportRows, alias));
-      const beyond = new Set(plan.beyond);
-      const settled = new Set(plan.settled);
-      const others = new Map([...alias].filter(([, S]) => !beyond.has(S)));
-      const frames = {
-        figures: [...plan.figures, ...others.keys()],
-        settled: [...plan.settled, ...[...others].filter(([, S]) => settled.has(S)).map(([m]) => m)],
-        before: (S: string): FrameBefore => (others.has(S) ? { ...frameOf(others.get(S)!), figure: others.get(S)! } : frameOf(S)),
       };
+      const done = { created: 0, facets: 0, conflicted: 0, stats: noStats(), exportRows: [] as Row[], frames: [] as Frame[], pending: [] as Entry[], applied: [] as Entry[] };
+      for (const portion of portions) {
+        const of = <T>(all: ReadonlyMap<string, readonly T[]>): T[] => portion.figures.flatMap((S) => all.get(S) ?? []);
+        const others = new Map(portion.figures.flatMap((S) => (members.get(S) ?? []).map((m) => [m, S] as const)));
+        const state = {
+          ...(await readPortion(tx, userId, new Set([...portion.figures, ...others.keys()]), portion.copies)),
+          rowBases: new Map(of(basesOf).map((r) => [r.id, r])),
+          items: new Map(of(itemsOf)),
+          kept: new Map(of(keptOf)),
+          settled,
+        };
+        const plan = await inSlices(
+          planSteps({
+            state,
+            rows: of(rowsOf),
+            keepIds: of(keepIdsOf),
+            importNumber,
+            exportDate: req.exportDate,
+            occId: (mfcId, ordinal) => importOccId(key, userId, mfcId, ordinal),
+            alias: others,
+          }),
+        );
+        // A figure value is written above the newest of the figure's heads, so the import's value shows.
+        const seen = await inSlices(aliasSteps(state, others));
+        // Set-based (IMPORT-FILL U3-2): the feed and state the per-event applyEvent loop wrote, in a
+        // few statements a portion, so the lock a sibling device's Push waits on is held for seconds.
+        await writeAll(plan.writes, seen.facets);
+        // Each figure as the import found it: a late edit is replayed against it (./replay.ts). Each other
+        // head of an aliased figure gets a frame row naming the figure, so an edit made under it is late
+        // on that figure too.
+        const frameOf = await inSlices(frameSteps(state, plan.exportRows, others));
+        const wrote = new Set(plan.settled);
+        await inSlices(each(plan.figures, (S) => done.frames.push(frameRow(S, wrote.has(S), frameOf(S)))));
+        await inSlices(each([...others], ([m, S]) => done.frames.push(frameRow(m, wrote.has(S), { ...frameOf(S), figure: S }))));
+        await saveBases(tx, userId, importNumber, {
+          rows: plan.rowBases,
+          rowsGone: plan.rowBasesGone,
+          copies: plan.copyBases,
+          fields: plan.fieldBases,
+          items: plan.items,
+          kept: { add: new Map(), gone: plan.keptGone },
+        });
+        done.created += createdCopies(plan.writes);
+        done.facets += plan.writes.length;
+        done.conflicted += plan.conflicted.length;
+        for (const k of Object.keys(done.stats) as (keyof Plan['stats'])[]) done.stats[k] += plan.stats[k];
+        for (const r of plan.exportRows) done.exportRows.push(r);
+        for (const e of plan.pending) done.pending.push(e);
+        for (const e of plan.applied) done.applied.push(e);
+      }
+      // The next import reads these copies again: past the limit now, it would be refused whatever it states.
+      if (links.size + done.created > limits.copiesOnRecord) throw tooManyOnRecord(limits.copiesOnRecord);
+      const pref = await readFacet(tx, userId, importPrefKey(SITE));
+      const policy = pref?.op === 'upsert' ? (JSON.parse(pref.payload) as { import_policy: string }).import_policy : 'ASK';
+      if (policy !== 'ASK' && done.conflicted > 0) {
+        throw new ConnectError(
+          `import_policy ${policy} would settle ${done.conflicted} conflict(s); settling by preference is not built yet: answer them, or set ASK`,
+          Code.FailedPrecondition,
+        );
+      }
+      const labels = await inSlices(labelSteps(decided.created, await readFacets(tx, userId, decided.created.map((c) => labelKey(c.head))), req.exportDate));
+      await writeAll(labels, new Map());
+      // Pending after the import: what it kept or raised, and every item of a figure it did not decide.
+      const standing = [...items.values()].filter((i) => !decides.has(figureOf(i.head)));
+      const payloads = await readFacets(tx, userId, standing.map((i) => `${FIGURE_ITEM_PREFIX}${i.head}`));
+      for (const i of standing) done.pending.push({ head: i.head, rev: i.rev, payload: payloads.get(`${FIGURE_ITEM_PREFIX}${i.head}`)!.payload });
+      const inHeadOrder = (a: Entry, b: Entry): number => bytewise(a.head, b.head);
+      done.pending.sort(inHeadOrder);
+      done.applied.sort(inHeadOrder);
+
       const marker = importMarkerKey(SITE);
       const previous = await readFacet(tx, userId, marker);
       await applyEvent(
@@ -326,49 +423,27 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
         { facetKey: marker, op: 'upsert', payload: JSON.stringify({ import: importNumber, export_date: req.exportDate }), version: writeVersion(version, previous?.version) },
         feed,
       );
-      await recordRun(tx, userId, {
-        importNumber,
-        exportDate: req.exportDate,
-        version,
-        markerSeq: await feedHead(tx, userId),
-        ...frames,
-      });
-      await saveBases(tx, userId, importNumber, {
-        rows: plan.rowBases,
-        rowsGone: plan.rowBasesGone,
-        copies: plan.copyBases,
-        fields: plan.fieldBases,
-        items: plan.items,
-        kept: { add: new Map(), gone: plan.keptGone },
-      });
-      await saveExportRows(tx, userId, plan.exportRows);
+      await recordRun(tx, userId, { importNumber, exportDate: req.exportDate, version, markerSeq: await feedHead(tx, userId), frames: done.frames });
+      await saveExportRows(tx, userId, done.exportRows.sort(byId));
       await recordDemand(tx, userId, decided.demand, demandQuota);
 
       const item = (prefix: string, answers: ImportAnswer[]) => (entry: { head: string; rev: string; payload: string }) =>
         create(ImportReviewItemSchema, { facetKey: `${prefix}${entry.head}`, headId: entry.head, rev: entry.rev, answers, payload: entry.payload });
-      const review = plan.pending.map(item(FIGURE_ITEM_PREFIX, [ImportAnswer.KEEP, ImportAnswer.TAKE, ImportAnswer.PER_COPY]));
+      const review = done.pending.map(item(FIGURE_ITEM_PREFIX, [ImportAnswer.KEEP, ImportAnswer.TAKE, ImportAnswer.PER_COPY]));
       return create(ImportMfcExportResponseSchema, {
         resolved: decided.spineResolved,
         unresolved: await inSlices(
           each(unresolved, ({ row, reason }) => create(UnresolvedMfcRowSchema, { mfcId: row.rawId, status: row.rawStatus, line: row.line, reason })),
         ),
-        added: plan.stats.added,
-        moved: plan.stats.moved,
-        unchanged: plan.stats.unchanged,
-        removed: plan.stats.removed,
-        keptNewer: plan.stats.keptNewer,
-        facetsWritten,
-        occurrencesAdded: plan.stats.occurrencesAdded,
-        occurrencesStatusChanged: plan.stats.occurrencesStatusChanged,
-        occurrencesRemoved: plan.stats.occurrencesRemoved,
-        conflictsRaised: plan.stats.conflictsRaised,
-        conflictsPending: plan.pending.length,
+        ...done.stats,
+        facetsWritten: done.facets + labels.length + 1,
+        conflictsPending: done.pending.length,
         importNumber,
         review:
           review.length === 0
             ? []
             : [create(ImportReviewGroupSchema, { kind: ImportReviewKind.CONFLICT, items: review, bulk: [ImportAnswer.KEEP, ImportAnswer.TAKE] })],
-        applied: plan.applied.map(item(CHANGE_ITEM_PREFIX, [ImportAnswer.UNDO, ImportAnswer.DISMISS])),
+        applied: done.applied.map(item(CHANGE_ITEM_PREFIX, [ImportAnswer.UNDO, ImportAnswer.DISMISS])),
       });
     };
 

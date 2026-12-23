@@ -58,8 +58,15 @@ export const REGISTRY: GuardEntry[] = [
   read('importStore.readFiguresState.changes', /^SELECT facet_key, version, op, '' AS payload FROM facet_state WHERE user_id = \$1 AND facet_key = ANY\(\$2::text\[\]\)$/),
   // figureOccs (C-2): the copies of S by head, by origin, by base.
   read('importStore.figureOccs', /^SELECT split_part\(facet_key, '\/', 2\) AS occ FROM facet_state WHERE user_id = \$1 AND /),
-  // The same copies for an import's figures, a batch of heads at a time (readFiguresState).
-  read('importStore.figuresOccs.base', /^SELECT occ_id::text AS occ FROM import_copy_base WHERE user_id = \$1 AND head_id = ANY\(\$2::uuid\[\]\)$/),
+  // The same copies for all an import's figures, a batch of heads or row ids at a time.
+  read('importStore.readCopyLinks.head', /^SELECT split_part\(facet_key, '\/', 2\) AS occ, occ_head AS via FROM facet_state WHERE user_id = \$1 AND occ_head = ANY\(\$2::text\[\]\) LIMIT \d+$/),
+  read('importStore.readCopyLinks.origin', /^SELECT split_part\(facet_key, '\/', 2\) AS occ, occ_origin AS via FROM facet_state WHERE user_id = \$1 AND occ_origin = ANY\(\$2::text\[\]\) LIMIT \d+$/),
+  read('importStore.readCopyLinks.base', /^SELECT occ_id::text AS occ, head_id::text AS via FROM import_copy_base WHERE user_id = \$1 AND head_id = ANY\(\$2::uuid\[\]\) LIMIT \d+$/),
+  // Which placeholder heads hold anything: one primary-key probe a head, about four buffers, most of them
+  // for nothing. Bounded by the heads of a batch (the whale's 4,000 here, 10,000 at most), not by the rows.
+  read('importStore.headsWithValues.values', /^SELECT h\.head FROM unnest\(\$2::text\[\]\) AS h\(head\) CROSS JOIN LATERAL \(SELECT 1 FROM facet_state f/, { base: 20_000, perRow: 4 }),
+  read('importStore.headsWithValues.items', /^SELECT facet_key FROM facet_state WHERE user_id = \$1 AND facet_key = ANY\(\$2::text\[\]\)$/),
+  read('importStore.headsWithValues.fieldBases', /^SELECT DISTINCT head_id::text AS head FROM import_field_base WHERE user_id = \$1 AND head_id = ANY\(\$2::uuid\[\]\)$/),
   // The import's pre-lock read of the member's placeholder bases (index import_row_base_user_head_idx, a uuid range).
   read('importStore.placeholderBases', /^SELECT mfc_id, head_id::text AS head FROM import_row_base WHERE user_id = \$1 AND head_id BETWEEN \$2::uuid AND \$3::uuid$/),
   // An aliased figure's heads only (index import_frame_head_idx): the last import that settled each.
