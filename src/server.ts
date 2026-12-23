@@ -49,7 +49,7 @@ import { resolveAuthConfig, resolveRoutePrefix } from './auth/config.js';
 import { createAccessTokenVerifier, createJwksFor } from './auth/oidc.js';
 import { createDeviceStore } from './auth/plugin.js';
 import { productionConnectOptions } from './connect/register.js';
-import { createCoordinatorPool, describeTarget } from './db/pool.js';
+import { createServicePools, describeTarget } from './db/pool.js';
 import { dispatchPerHour } from './import/demand-close.js';
 import { startDemandTopup, topupEveryMs } from './import/demand-topup.js';
 import { startTelemetry } from './platform/telemetry.js';
@@ -58,7 +58,7 @@ const port = Number(process.env['COORDINATOR_PORT'] ?? '5052');
 const host = process.env['COORDINATOR_HOST'] ?? '0.0.0.0';
 
 const telemetry = startTelemetry();
-const pool = createCoordinatorPool();
+const { pool, health } = createServicePools();
 
 // Resolved BEFORE listen: a missing or malformed setting must stop the process
 // here, not surface as a 401 storm once traffic arrives.
@@ -72,7 +72,8 @@ const routePrefix = resolveRoutePrefix();
 const connectOptions = productionConnectOptions(pool);
 
 const app = buildApp({
-  db: pool,
+  // /healthz alone: its own connection, whatever the requests do to the pool.
+  db: health,
   telemetry: telemetry.state,
   // As typed: the logger trims and lowercases it, and logs at info, saying so
   // once, for a value that names no level (platform/logger.ts).
@@ -145,7 +146,7 @@ const shutdown = (signal: string): void => {
   void topup
     .stop()
     .then(() => app.close())
-    .then(() => pool.end())
+    .then(() => Promise.all([pool.end(), health.end()]))
     .then(() => telemetry.shutdown())
     .then(() => process.exit(0));
   // Hard stop if a connection wedges the drain. unref'd so it never holds the

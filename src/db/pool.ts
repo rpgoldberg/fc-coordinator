@@ -85,6 +85,24 @@ export function createCoordinatorPool(overrides: pg.PoolConfig = {}, env: Env = 
   return pool;
 }
 
+/** A health probe's answer comes within this: under the kubelet's 3 s. */
+export const HEALTH_TIMEOUT_MS = 2_000;
+
+/**
+ * The service's pool, and one connection beside it that only /healthz uses: requests that fill the
+ * pool must not take the pod out of rotation. PG_POOL_MAX stays the total of the two, since the
+ * database role's connection limit counts them all. The health connection is kept open, so a probe
+ * does not depend on the role having one to spare, and a probe that gets no answer fails in
+ * HEALTH_TIMEOUT_MS rather than holding up the next.
+ */
+export function createServicePools(env: Env = process.env): { pool: pg.Pool; health: pg.Pool } {
+  const max = Math.max(1, poolConfigFromEnv(env).max! - 1);
+  return {
+    pool: createCoordinatorPool({ max }, env),
+    health: createCoordinatorPool({ max: 1, idleTimeoutMillis: 0, connectionTimeoutMillis: HEALTH_TIMEOUT_MS, query_timeout: HEALTH_TIMEOUT_MS }, env),
+  };
+}
+
 /** The slice of pg.Pool /healthz needs. Keeps the route testable without a database. */
 export interface QueryableDb {
   query(text: string): Promise<unknown>;

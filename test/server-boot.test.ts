@@ -2,7 +2,7 @@
 // coverage gate, so without this a boot line or a verifier that lost an issuer leaves the suite green.
 // No database is reached: the pool connects on first query, and the demand sweep is off.
 import { spawn } from 'node:child_process';
-import type { AddressInfo } from 'node:net';
+import { createServer as createTcpServer, type AddressInfo, type Socket } from 'node:net';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -99,6 +99,32 @@ describe('the process entrypoint', () => {
       expect(res.headers.get('www-authenticate'), iss).toContain(
         accepted.includes(iss) ? 'error="use_dpop_nonce"' : 'error="invalid_token"',
       );
+    }
+  });
+
+  it('/healthz has a connection of its own: a database that never answers is reported in time, probe after probe', async () => {
+    // Accepts every connection and says nothing. On the shared pool, which has no time limit, a probe would wait for good.
+    const sockets = new Set<Socket>();
+    const silent = createTcpServer((socket) => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+    });
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+    closers.push(async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => silent.close(resolve));
+    });
+    const server = await boot({
+      OIDC_ISSUER: OLD,
+      OIDC_AUDIENCE: 'fc-coordinator',
+      OIDC_JWKS_URI: 'http://127.0.0.1:1/jwks',
+      PGPORT: String((silent.address() as AddressInfo).port),
+    });
+    expect(server.state, server.out()).toBe('listening');
+    for (let probe = 0; probe < 2; probe += 1) {
+      const res = await fetch(`${server.base}/healthz`, { signal: AbortSignal.timeout(20_000) });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ status: 'degraded', db: 'down' });
     }
   });
 

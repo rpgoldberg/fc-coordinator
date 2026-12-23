@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
+  HEALTH_TIMEOUT_MS,
   createCoordinatorPool,
+  createServicePools,
   describeTarget,
   poolConfigFromEnv,
   probeDatabase,
@@ -159,6 +161,22 @@ describe('db/pool — probeDatabase', () => {
     });
     expect(result.reachable).toBe(false);
     expect(result.code).toBe('UNKNOWN');
+  });
+});
+
+describe('db/pool — createServicePools', () => {
+  it.each([
+    ['7', 6],
+    [undefined, 9],
+    ['1', 1],
+  ])('PG_POOL_MAX %s: one connection is the health check\'s own, the rest are the pool', async (configured, max) => {
+    const { pool, health } = createServicePools({ PGHOST: 'pg.internal', PG_POOL_MAX: configured });
+    try {
+      expect(pool.options.max).toBe(max);
+      expect(health.options).toMatchObject({ max: 1, host: 'pg.internal', idleTimeoutMillis: 0, connectionTimeoutMillis: HEALTH_TIMEOUT_MS, query_timeout: HEALTH_TIMEOUT_MS });
+    } finally {
+      await Promise.all([pool.end(), health.end()]);
+    }
   });
 });
 
