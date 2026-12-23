@@ -2,6 +2,9 @@
 // again (MG-1, WK-14a and WK-14b). Online only: the client has pushed its outbox first
 // (import.proto ONLINE ONLY).
 //
+// Imports take turns: a process works on one at a time, and the others wait in the order they came,
+// without a connection. A full line, or a turn that does not come in time, is UNAVAILABLE.
+//
 //   1. Read the export by header (./rows.ts): a missing ID or Status column, a cell that is not
 //      what its column holds, csv_text over 2 MiB or a bad export_date is INVALID_ARGUMENT.
 //   2. Resolve each MFC id to its spine head, 200 refs a call (./resolve.ts). Spine unreachable:
@@ -49,6 +52,7 @@ import {
   transaction,
   type SyncPool,
 } from '../sync/store.js';
+import { KeyedSerialiser } from '../sync/serialise.js';
 import { aliasOf, aliasState, heldPlaceholders } from './alias.js';
 import { DEFAULT_DEMAND_DAILY_QUOTA, recordDemand } from './demand.js';
 import { knownHeads, recordKnown } from './known.js';
@@ -65,6 +69,10 @@ import { importVersion, writeVersion } from './version.js';
 export const MAX_CSV_BYTES = 2 * 1024 * 1024;
 /** The import waits this long for its user's lock, then answers UNAVAILABLE, as a Push does. */
 export const IMPORT_LOCK_TIMEOUT_MS = 5_000;
+/** Imports that may work or wait in this process: one works, the others hold their file's text and nothing else. */
+export const IMPORTS_IN_LINE = 9;
+/** An import waits this long for its turn: with its own work after it, still inside the app's 120 s. */
+export const IMPORT_TURN_TIMEOUT_MS = 60_000;
 const SITE = 'mfc';
 /** Passes (lookup, pre-write, transaction) an import makes while its known ids keep missing under the lock; then UNAVAILABLE. */
 export const KNOWN_PASSES = 3;
@@ -81,6 +89,7 @@ export interface ImportRoutesDeps {
   /** The clock export_date is checked against and the spine's now_iso. */
   now?: () => Date;
   lockTimeoutMs?: number;
+  turnTimeoutMs?: number;
   /** NEW MFC ids a member's imports may queue a UTC day (DEMAND_DAILY_QUOTA, ./demand.ts); unset = the default. */
   demandQuota?: number;
   /** The app's logger: an unexpected failure's cause (../platform/errorCause.ts). Unset = silent. */
@@ -117,6 +126,28 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
   const now = deps.now ?? (() => new Date());
   const lockTimeoutMs = deps.lockTimeoutMs ?? IMPORT_LOCK_TIMEOUT_MS;
   const demandQuota = deps.demandQuota ?? DEFAULT_DEMAND_DAILY_QUOTA;
+  const turnTimeoutMs = deps.turnTimeoutMs ?? IMPORT_TURN_TIMEOUT_MS;
+  /** Every member's imports, under one key: what an import reads and plans is in memory for one of them at a time. */
+  const line = new KeyedSerialiser(IMPORTS_IN_LINE);
+
+  /** Run `work` when its turn comes, before which it holds no connection. */
+  const inTurn = async <T>(work: () => Promise<T>, caller: AbortSignal): Promise<T> => {
+    let began = false;
+    try {
+      return await line.run(
+        SITE,
+        () => {
+          began = true;
+          return work();
+        },
+        AbortSignal.any([caller, AbortSignal.timeout(turnTimeoutMs)]),
+      );
+    } catch (err) {
+      if (began) throw err;
+      if (caller.aborted) throw new ConnectError('the caller went away', Code.Canceled);
+      throw new ConnectError('The server is busy with other imports. Nothing was changed. Try again in a minute.', Code.Unavailable);
+    }
+  };
 
   const importMfcExport = async (req: ImportMfcExportRequest, ctx: HandlerContext): Promise<ImportMfcExportResponse> => {
     const userId = ctx.values.get(kCallerSubject);
@@ -128,7 +159,10 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
     if (key === null) throw new ConnectError('the MFC import is not configured', Code.Unavailable);
     if (Buffer.byteLength(req.csvText, 'utf8') > MAX_CSV_BYTES) throw invalid('csv_text is over 2 MiB');
     checkExportDate(req.exportDate, now());
+    return inTurn(() => importRows(req, userId, key), ctx.signal);
+  };
 
+  const importRows = async (req: ImportMfcExportRequest, userId: string, key: Uint8Array): Promise<ImportMfcExportResponse> => {
     const rows = readRows(req.csvText);
     const asked = rows.filter((r) => r.reason === undefined).map((r) => r.id!);
     // The spine lookup stays outside the user's lock; what it means for each row depends on the row
