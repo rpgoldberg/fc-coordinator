@@ -102,6 +102,23 @@ export function* aliasOfSteps(rows: readonly Row[], bases: ReadonlyMap<string, R
   return out;
 }
 
+/**
+ * Every head an import may decide a figure under or read as one of it (aliasOf), and the MFC ids of
+ * the rows and row bases: the head each names, the one the spine resolves its id to now (`heads`), and
+ * its placeholder's.
+ */
+export function* figuresSteps(rows: readonly Row[], bases: ReadonlyMap<string, Row>, heads: ReadonlyMap<string, string>): Steps<{ heads: Set<string>; ids: Set<string> }> {
+  const out = { heads: new Set<string>(), ids: new Set<string>() };
+  for (const some of [rows, bases.values()]) {
+    for (const r of some) {
+      yield;
+      out.ids.add(r.id);
+      for (const hd of [r.head, heads.get(r.id), phOf(r.id)]) if (hd !== undefined && hd !== null) out.heads.add(hd);
+    }
+  }
+  return out;
+}
+
 /** S's other heads, by S. */
 export function membersOf(alias: Alias): Map<string, string[]> {
   const out = new Map<string, string[]>();

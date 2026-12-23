@@ -45,7 +45,7 @@ export function* each<T, U>(items: readonly T[], f: (item: T) => U): Steps<U[]> 
 }
 
 /** `items` in batches, in order: each closes once its items weigh `size` together (one each unless `weigh` says). */
-export function* batches<T>(items: readonly T[], size: number, weigh: (item: T) => number = () => 1): Generator<T[], void, undefined> {
+export function* batches<T>(items: Iterable<T>, size: number, weigh: (item: T) => number = () => 1): Generator<T[], void, undefined> {
   let batch: T[] = [];
   let weight = 0;
   for (const x of items) {

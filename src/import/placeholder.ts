@@ -169,12 +169,14 @@ const CONTROL = /\p{Cc}/gu;
  */
 export const labelWrites = (created: Decided['created'], facets: ReadonlyMap<string, unknown>, exportDate: string): Write[] => finish(labelSteps(created, facets, exportDate));
 
+export const labelKey = (head: string): string => `uf/${head}/label`;
+
 /** labelWrites, pausing after each title. */
 export function* labelSteps(created: Decided['created'], facets: ReadonlyMap<string, unknown>, exportDate: string): Steps<Write[]> {
   const out: Write[] = [];
   for (const { head, title } of created) {
     yield;
-    const facetKey = `uf/${head}/label`;
+    const facetKey = labelKey(head);
     const name = [...(title ?? '').replace(CONTROL, ' ').trim()].slice(0, LABEL_MAX_CODE_POINTS).join('');
     if (name === '' || facets.has(facetKey)) continue;
     const body = { name, edited_at: `${exportDate}T00:00:00Z`, tz: 'UTC' };

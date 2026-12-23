@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { batches, each, finish, inSlices, type Steps } from './slices.js';
+import { SLICE_MS, batches, each, finish, inSlices, type Steps } from './slices.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -36,6 +36,16 @@ describe('slices', () => {
     const gaps = turns.slice(1).map((t, i) => t - turns[i]!);
     expect(Math.max(...gaps)).toBe(10);
     expect(gaps.filter((g) => g > 0)).toHaveLength(10);
+  });
+
+  it('a slice is 10 ms unless the caller says otherwise', async () => {
+    const clock = { now: 0 };
+    vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+    const slices = vi.spyOn(globalThis, 'setImmediate');
+    await inSlices(work(100, 1, clock));
+    // One turn before each slice: ten of work, and the one that finds it done.
+    expect(slices.mock.calls.length).toBe(11);
+    expect(SLICE_MS).toBe(10);
   });
 
   it('a fault in the work reaches the caller', async () => {

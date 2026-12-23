@@ -16,12 +16,11 @@
 //      imp/mfc/import last (sync.proto rule 7), each write versioned
 //      <server instant>#<import number>#<reserved server device> and minted above the facet's own.
 //
-// What one import may cost the other members of this process: its copies are bounded before it is
-// planned (IMPORT_LIMITS), its long loops give the event loop back every few milliseconds
-// (../platform/slices.ts), and a member has one import running at a time, a second one being refused
-// before it takes a pooled connection. Another process's import or Push of the member is met at the
-// user's lock, which is tried, never queued for: between tries the import holds no connection, and it
-// gives up after IMPORT_LOCK_TIMEOUT_MS.
+// What one import may cost the other members of this process: it reads the figures of its own file and
+// of the last import, never all the member holds, within IMPORT_LIMITS; its long loops give the event
+// loop back every few milliseconds (../platform/slices.ts); and a member's second import is refused
+// while the first works or waits. It queues for the user's lock as a Push does, so the member's
+// devices cannot keep it out: one import at a time makes that one waiting connection at most.
 //
 // Refused with FAILED_PRECONDITION before anything is written: an export whose row the spine now
 // resolves to another figure than the one its row base names (a merge or a move), and a conflict a
@@ -29,7 +28,6 @@
 // acknowledgements, and the replay of a late edit, which ./holds.ts holds instead. The answers to
 // the items this import raises are applied in Push (./answers.ts).
 import { createSecretKey, type KeyObject } from 'node:crypto';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { create } from '@bufbuild/protobuf';
 import { Code, ConnectError, type ConnectRouter, type HandlerContext } from '@connectrpc/connect';
 import {
@@ -47,7 +45,7 @@ import {
 } from '@figurecollecting/fc-api-contract';
 import type { SpineCatalog } from '../connect/catalog.js';
 import { kCallerDevice, kCallerSubject } from '../connect/identity.js';
-import { errorCause } from '../platform/errorCause.js';
+import { connectionLost, errorCause } from '../platform/errorCause.js';
 import { each, inSlices } from '../platform/slices.js';
 import {
   FeedTransaction,
@@ -56,14 +54,14 @@ import {
   applyEvents,
   boundLockWaits,
   feedHead,
+  lockUser,
   readFacet,
   serverNow,
   transaction,
-  tryLockUser,
   type SyncPool,
 } from '../sync/store.js';
 import { KeyedSerialiser, QueueFull } from '../sync/serialise.js';
-import { aliasOfSteps, aliasSteps, heldSteps } from './alias.js';
+import { aliasOfSteps, aliasSteps, figuresSteps, heldSteps } from './alias.js';
 import { DEFAULT_DEMAND_DAILY_QUOTA, recordDemand } from './demand.js';
 import { knownHeads, recordKnown } from './known.js';
 import { importOccId } from './occ.js';
@@ -73,8 +71,9 @@ import { frameSteps, type FrameBefore } from './replay.js';
 import { resolveMfcIds } from './resolve.js';
 import type { Row } from './figure.js';
 import { exportSteps, type ExportError, type ExportRow } from './rows.js';
-import { copyFacetsHeld, lastImportNumber, lastSettled, placeholderBases, readImportState, recordRun, saveBases, saveExportRows } from './store.js';
+import { lastImportNumber, lastSettled, placeholderBases, readFiguresState, readRowBases, recordRun, saveBases, saveExportRows } from './store.js';
 import { importVersion, writeVersion } from './version.js';
+import type { Write } from './writes.js';
 
 /** import.proto ImportMfcExportRequest.csv_text: at most 2 MiB of UTF-8. */
 export const MAX_CSV_BYTES = 2 * 1024 * 1024;
@@ -83,19 +82,16 @@ export const IMPORT_LOCK_TIMEOUT_MS = 5_000;
 export interface ImportLimits {
   /** Copies the planned rows state, a row of Count 0 counting as one. */
   copies: number;
-  /** Copy facets the member holds, removed copies and those this import adds included: what an import reads into memory. */
-  heldFacets: number;
+  /** Copies on record of the figures it decides on (this file's and the last import's), removed ones and those it adds included. */
+  copiesOnRecord: number;
 }
 /**
- * The most one import works on. A real list is about 1,000 rows of Count 1 to 3. `copies` is chosen by
- * measurement in a 512 MB scope: at 20,000 a turn of the event loop took at most 65 ms of CPU and the
- * process stayed under 300 MB; at 40,000 it did not (99,000 took 11 s in one turn, and the same file
- * again ran out of memory). It is also the member's placeholder cap (./placeholder.ts), whose rows past
- * the budget are not planned and do not count. `heldFacets` is the same copies with their four facets
- * (origin, head, status, filing). An import that would take the member past it is refused, so importing
- * does not by itself lock a member out.
+ * The most one import works on. A real list is about 1,000 rows of Count 1 to 3. `copies` is also the
+ * member's placeholder cap (./placeholder.ts), whose rows past the budget are not planned and do not
+ * count. `copiesOnRecord` is two such lists, one replacing the other. What a member holds beside those
+ * figures is not read and has no limit here.
  */
-export const IMPORT_LIMITS: ImportLimits = Object.freeze({ copies: 20_000, heldFacets: 80_000 });
+export const IMPORT_LIMITS: ImportLimits = Object.freeze({ copies: 20_000, copiesOnRecord: 40_000 });
 /** Imports that may work or wait in this process: one works, the others hold their file's text and nothing else. */
 export const IMPORTS_IN_LINE = 9;
 /** An import waits this long for its turn: with its own work after it, still inside the app's 120 s. */
@@ -105,11 +101,6 @@ const SITE = 'mfc';
 export const KNOWN_PASSES = 3;
 /** Thrown under the lock when a placeholder the import maps to its real head is not in mfc_known: the transaction rolls back. */
 const NOT_RECORDED = new Error('a known id was not recorded before the lock');
-/** Thrown when the user's lock is not free: the transaction rolls back and gives its connection up. */
-const LOCK_HELD = new Error("the user's lock is held elsewhere");
-/** Between two tries at the user's lock. */
-const LOCK_RETRY_MS = 100;
-const writesHeld = (): ConnectError => new ConnectError("this user's writes are held elsewhere: retry later", Code.Unavailable);
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 export interface ImportRoutesDeps {
@@ -152,13 +143,16 @@ const amount = (n: number): string => n.toLocaleString('en-US');
 /** The copies the planned rows state. A row of Count 0 is a figure to decide all the same: it counts as one. */
 const statedCopies = (rows: readonly Row[]): number => rows.reduce((n, r) => n + Math.max(1, r.count), 0);
 
-/** What an import writes for a copy it creates: its origin, head and status. */
-const FACETS_A_COPY = 3;
-/** The copies the rows state beyond their bases: about what the import will create. */
-const addedCopies = (rows: readonly Row[], bases: ReadonlyMap<string, Row>): number => rows.reduce((n, r) => n + Math.max(0, r.count - (bases.get(r.id)?.count ?? 0)), 0);
+/** The copies that go on record new: only those get an origin, a restored one (stats.occurrencesAdded has it too) keeps its own. */
+const createdCopies = (writes: readonly Write[]): number => writes.reduce((n, w) => n + Number(w.facetKey.startsWith('occ/') && w.facetKey.endsWith('/origin')), 0);
 
-const tooManyHeld = (what: string): ConnectError =>
-  new ConnectError(`${what} more copies than an import can take in, copies removed earlier included`, Code.FailedPrecondition);
+const busy = (): ConnectError => new ConnectError('The server is busy with other imports. Nothing was changed. Try again in a minute.', Code.Unavailable);
+
+const tooManyOnRecord = (most: number): ConnectError =>
+  new ConnectError(
+    `The figures in this file and in your last import have more than ${amount(most)} copies on record, removed ones included. That is the most one import can work on. Nothing was changed. Import a shorter list.`,
+    Code.FailedPrecondition,
+  );
 
 async function readRows(csvText: string): Promise<ExportRow[]> {
   try {
@@ -197,7 +191,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
     } catch (err) {
       if (began) throw err;
       if (caller.aborted) throw new ConnectError('the caller went away', Code.Canceled);
-      throw new ConnectError('The server is busy with other imports. Nothing was changed. Try again in a minute.', Code.Unavailable);
+      throw busy();
     }
   };
 
@@ -241,31 +235,32 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
 
     const write = async (tx: Parameters<Parameters<typeof transaction>[1]>[0]): Promise<ImportMfcExportResponse> => {
       await boundLockWaits(tx, lockTimeoutMs);
-      if (!(await tryLockUser(tx, userId))) throw LOCK_HELD;
-      const held = await copyFacetsHeld(tx, userId, limits.heldFacets);
-      if (held > limits.heldFacets) throw tooManyHeld('this collection holds');
+      await lockUser(tx, userId);
+      locked = true;
       const importNumber = (await lastImportNumber(tx, userId)) + 1;
-      const read = await readImportState(tx, userId);
+      const rowBases = await readRowBases(tx, userId);
       // INV-K under the lock: each id the import now decides as ph(N) with its real head R must be in
       // mfc_known as N -> R. A placeholder base committed after the pre-write (another import or a revision
       // of this member) was not recorded by it: roll back and pass again (never recorded in here).
       const owed = [...heads].filter(([id]) => {
-        const base = read.rowBases.get(id);
+        const base = rowBases.get(id);
         return base !== undefined && isPlaceholderOf(base.head, id);
       });
       if (owed.length > 0) {
         const recorded = await knownHeads(tx, owed.map(([id]) => id));
         if (owed.some(([id, R]) => recorded.get(id) !== R)) throw NOT_RECORDED;
       }
-      const decided = await inSlices(decideRowsSteps(rows, heads, read.rowBases));
+      const decided = await inSlices(decideRowsSteps(rows, heads, rowBases));
       const { unresolved } = decided;
       const stated = statedCopies(decided.rows);
       if (stated > limits.copies) throw invalid(`this export states ${amount(stated)} copies; one import takes at most ${amount(limits.copies)}`);
-      if (held + FACETS_A_COPY * addedCopies(decided.rows, read.rowBases) > limits.heldFacets) throw tooManyHeld('with this export the collection would hold');
+      const figures = { ...(await inSlices(figuresSteps(decided.rows, rowBases, heads))), unnamed: decided.created.map((c) => c.head) };
+      const read = await readFiguresState(tx, userId, rowBases, figures, limits.copiesOnRecord);
+      if (read === undefined) throw tooManyOnRecord(limits.copiesOnRecord);
       // A placeholder whose id the spine now knows is one figure with its real head (./alias.ts).
-      const alias = await inSlices(aliasOfSteps(decided.rows, read.rowBases, heads, await inSlices(heldSteps(read))));
+      const alias = await inSlices(aliasOfSteps(decided.rows, rowBases, heads, await inSlices(heldSteps(read.state))));
       // Which head of each such figure an import settled last: its field base is MFC's last statement.
-      const state = { ...read, settled: await lastSettled(tx, userId, [...new Set([...alias.keys(), ...alias.values()])]) };
+      const state = { ...read.state, settled: await lastSettled(tx, userId, [...new Set([...alias.keys(), ...alias.values()])]) };
       const plan = await inSlices(
         planSteps({
           state,
@@ -277,6 +272,8 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
           alias,
         }),
       );
+      // The next import reads these figures again: past the limit now, it would be refused whatever it states.
+      if (read.copies + createdCopies(plan.writes) > limits.copiesOnRecord) throw tooManyOnRecord(limits.copiesOnRecord);
       if (plan.beyond.length > 0) {
         throw new ConnectError(
           `this export has rows the spine now resolves to another figure (a merge or a move), touching ${plan.beyond.length} figure(s); importing those is not built yet`,
@@ -371,32 +368,25 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       });
     };
 
-    /** The transaction, begun again while another process holds the user's lock: it waits here, without a connection. */
-    const writeOnceFree = async (): Promise<ImportMfcExportResponse> => {
-      const until = performance.now() + lockTimeoutMs;
-      for (;;) {
-        try {
-          return await transaction(deps.db, write);
-        } catch (err) {
-          if (err !== LOCK_HELD) throw err;
-          if (performance.now() >= until) throw writesHeld();
-        }
-        await sleep(LOCK_RETRY_MS);
-      }
-    };
-
-    for (let pass = 1; ; pass += 1) {
+    /** Whether this try got the user's lock: a wait that ran out after it was for a row other members share. */
+    let locked = false;
+    let rowWaits = 0;
+    let unrecorded = 0;
+    for (;;) {
       await prepare();
+      locked = false;
       try {
-        return await writeOnceFree();
+        return await transaction(deps.db, write);
       } catch (err) {
         if (err === NOT_RECORDED) {
-          if (pass < KNOWN_PASSES) continue;
+          unrecorded += 1;
+          if (unrecorded < KNOWN_PASSES) continue;
           throw new ConnectError("this user's placeholders are changing: retry later", Code.Unavailable);
         }
-        // A lock on a row: the user's own never waits (tryLockUser).
-        if ((err as { code?: unknown }).code === LOCK_NOT_AVAILABLE) throw writesHeld();
-        throw err;
+        if ((err as { code?: unknown }).code !== LOCK_NOT_AVAILABLE) throw err;
+        if (!locked) throw new ConnectError("this user's writes are held elsewhere: retry later", Code.Unavailable);
+        rowWaits += 1;
+        if (rowWaits > 1) throw busy();
       }
     }
   };
@@ -408,7 +398,10 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       // A ConnectError is an answer the caller is told. Anything else is a fault it sees only as
       // Connect's "internal error": the line says what failed, by name and SQLSTATE, and never a
       // value, an id or SQL (COORD-500-CAUSE).
-      if (!(err instanceof ConnectError)) deps.log?.('error', { event: 'import.failed', ...errorCause(err) }, 'import failed');
+      if (err instanceof ConnectError) throw err;
+      deps.log?.('error', { event: 'import.failed', ...errorCause(err) }, 'import failed');
+      // A connection cut at the commit may have left the import done: the text claims neither.
+      if (connectionLost(err)) throw new ConnectError('The server lost its database for a moment. Check your collection, then import the file again.', Code.Unavailable);
       throw err;
     }
   };

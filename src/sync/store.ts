@@ -106,12 +106,6 @@ export async function lockUser(tx: SqlClient, userId: string): Promise<void> {
   await tx.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [LOCK_NAMESPACE, userId]);
 }
 
-/** lockUser without waiting: whether the lock was free, and is now this transaction's. */
-export async function tryLockUser(tx: SqlClient, userId: string): Promise<boolean> {
-  const { rows } = await tx.query<{ got: boolean }>('SELECT pg_try_advisory_xact_lock($1, hashtext($2)) AS got', [LOCK_NAMESPACE, userId]);
-  return rows[0]!.got;
-}
-
 /** The Postgres clock as a canonical bare instant, and in epoch microseconds. */
 export async function serverNow(db: SqlClient): Promise<{ iso: string; micros: bigint }> {
   // to_json renders ISO 8601 whatever the session DateStyle.

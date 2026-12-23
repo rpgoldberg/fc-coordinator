@@ -17,6 +17,17 @@ export interface ErrorCause {
   sqlstate?: string;
 }
 
+/** SQLSTATE class 08 and the server's own shutdowns; node's socket errors; node-postgres's errors for a connection that ended, which carry no code. */
+const LOST_CODE = /^(?:08...|57P0[123]|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT)$/;
+const LOST_TEXT = /^(?:Connection terminated|Client has encountered a connection error)/;
+
+/** Whether the database connection was lost or could not be made: the same call may work a moment later. */
+export function connectionLost(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const { code } = err as { code?: unknown };
+  return typeof code === 'string' ? LOST_CODE.test(code) : LOST_TEXT.test(err.message);
+}
+
 export function errorCause(err: unknown): ErrorCause {
   const error = err instanceof Error ? (NAME.test(err.name) ? err.name : 'Error') : err === null ? 'null' : typeof err;
   const code = typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : undefined;

@@ -18,7 +18,6 @@ export const REGISTRY: GuardEntry[] = [
   { id: 'tx', match: /^(BEGIN|COMMIT|ROLLBACK)$/, kind: 'control' },
   { id: 'store.boundLockWaits', match: /^SELECT set_config\('lock_timeout', \$1, true\)$/, kind: 'control' },
   { id: 'store.lockUser', match: /^SELECT pg_advisory_xact_lock\(\$1, hashtext\(\$2\)\)$/, kind: 'control' },
-  { id: 'store.tryLockUser', match: /^SELECT pg_try_advisory_xact_lock\(\$1, hashtext\(\$2\)\) AS got$/, kind: 'control' },
   { id: 'store.serverNow', match: /^SELECT to_json\(clock_timestamp\(\)\) #>> '\{\}' AS now$/, kind: 'control' },
   { id: 'pool.probe', match: /^SELECT 1$/, kind: 'control' },
 
@@ -50,19 +49,16 @@ export const REGISTRY: GuardEntry[] = [
   write('store.writeReceipt', /^INSERT INTO mutation_receipt \(user_id, client_id, request_sha256, outcomes\) VALUES/),
 
   // ── import state and writes (src/import/store.ts) ───────────────────────────────────────────
-  // The import reads the user's whole state: rows returned are the work, a few buffers each.
-  read('importStore.readImportState.facets', /^SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = \$1 AND \(facet_key LIKE 'occ\/%' OR/),
-  // The limit on what the read above brings in: an index-only count of the user's own copy facets, which
-  // stops one past the limit (80,001 entries, about 2,000 buffers at the whale's 41 entries a buffer).
-  read('importStore.copyFacetsHeld', /^SELECT count\(\*\)::integer AS n FROM \(SELECT 1 FROM facet_state WHERE user_id = \$1 AND facet_key LIKE 'occ\/%' LIMIT \$2\) AS held$/, { base: 3_000, perRow: 0 }),
-  read('importStore.rowBases',/^SELECT mfc_id, head_id, kind, count, fields FROM import_row_base WHERE user_id = \$1( AND head_id = \$2)?$/),
+  read('importStore.rowBases', /^SELECT mfc_id, head_id, kind, count, fields FROM import_row_base WHERE user_id = \$1( AND head_id = \$2)?$/),
   read('importStore.copyBases', /^SELECT occ_id, head_id, kind, import_removed FROM import_copy_base WHERE user_id = \$1( AND occ_id = ANY\(\$2::uuid\[\]\))?$/),
-  read('importStore.fieldBases', /^SELECT head_id, field, value FROM import_field_base WHERE user_id = \$1( AND head_id = \$2)?$/),
+  read('importStore.fieldBases', /^SELECT head_id, field, value FROM import_field_base WHERE user_id = \$1 AND head_id = (\$2|ANY\(\$2::uuid\[\]\))$/),
   read('importStore.items', /^SELECT head_id, rev, raised_import, side, comps FROM import_figure_item WHERE user_id = \$1( AND head_id = \$2)?$/),
   read('importStore.kept', /^SELECT occ_id, head_id, kind FROM import_kept_copy WHERE user_id = \$1( AND head_id = \$2)?$/),
   read('importStore.readFigureState.facets', /^SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = \$1 AND facet_key = ANY\(\$2::text\[\]\)$/),
   // figureOccs (C-2): the copies of S by head, by origin, by base.
   read('importStore.figureOccs', /^SELECT split_part\(facet_key, '\/', 2\) AS occ FROM facet_state WHERE user_id = \$1 AND /),
+  // The same copies for an import's figures, a batch of heads at a time (readFiguresState).
+  read('importStore.figuresOccs.base', /^SELECT occ_id::text AS occ FROM import_copy_base WHERE user_id = \$1 AND head_id = ANY\(\$2::uuid\[\]\)$/),
   // The import's pre-lock read of the member's placeholder bases (index import_row_base_user_head_idx, a uuid range).
   read('importStore.placeholderBases', /^SELECT mfc_id, head_id::text AS head FROM import_row_base WHERE user_id = \$1 AND head_id BETWEEN \$2::uuid AND \$3::uuid$/),
   // An aliased figure's heads only (index import_frame_head_idx): the last import that settled each.

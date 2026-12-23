@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { errorCause } from './errorCause.js';
+import { connectionLost, errorCause } from './errorCause.js';
 
 /** node-postgres's DatabaseError: name 'error', the SQLSTATE in code, values in the message and detail. */
 const pgError = (code: string) =>
@@ -9,6 +9,22 @@ const pgError = (code: string) =>
     detail: 'Key (user_id)=(0b6f2d7e-0000-4000-8000-000000000001) already exists.',
     where: 'SQL statement "INSERT INTO import_export_row ..."',
   });
+
+describe('connectionLost: a database connection that ended or could not be made', () => {
+  it.each(['08006', '57P01', '57P02', '57P03', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT'])('%s is one', (code) => {
+    expect(connectionLost(pgError(code))).toBe(true);
+  });
+
+  it.each(['Connection terminated unexpectedly', 'Connection terminated', 'Client has encountered a connection error and is not queryable'])('"%s", which has no code, is one', (text) => {
+    expect(connectionLost(new Error(text))).toBe(true);
+  });
+
+  it('any other error is not', () => {
+    for (const code of ['42703', '55P03', '57014', '57P04']) expect(connectionLost(pgError(code))).toBe(false);
+    expect(connectionLost(new Error('the row says: Connection terminated'))).toBe(false);
+    expect(connectionLost('Connection terminated')).toBe(false);
+  });
+});
 
 describe('errorCause (COORD-500-CAUSE): the name and the SQLSTATE or Node code, never a value', () => {
   it('a database error: its name and SQLSTATE, nothing of its message, detail or statement', () => {
